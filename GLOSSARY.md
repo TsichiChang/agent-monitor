@@ -50,6 +50,28 @@ _Avoid_: status dump, poll result, full state
 单个 **Agent Instance** 当前尚未解除的人类阻塞项（如待批权限或待答提问），用于在并发执行场景下界定 **waiting_input** 的持续边界。
 _Avoid_: pending request, lock, prompt
 
+### Multi-Agent Topology
+
+**Session**:
+顶层观测分组与状态聚合单元，对应单个独立交互会话、父子派生树或同级协作组；与目录级工作区及操作系统进程边界正交，分叉产生的新交互会话独立成为新的 **Session**。
+_Avoid_: workspace, project, conversation, run, process group
+
+**Root Instance**:
+某个 **Session** 内作为会话入口或主导协调者的顶级 **Agent Instance**，负责锚定该 **Session** 并在全员静默收束时裁决 **finished** 与 **idle**；无主对等协作场景下可缺省。
+_Avoid_: main agent, master, parent, lead, coordinator
+
+**Collaboration Group**:
+同一个 **Session** 内以同级对等或共享消息板方式协作的多个 **Agent Instance** 逻辑集合，用于归属无直接父子派生关系的团队成员。
+_Avoid_: team, swarm, crew, cluster, room
+
+**Auxiliary Instance**:
+保留在 **Session** 拓扑中供展开检查、但默认不参与顶层状态聚合的编排辅助角色 **Agent Instance**（如摘要播报或巡检监控节点），仅在自身进入 **waiting_input** 时例外向上冒泡。
+_Avoid_: system agent, helper, daemon agent, narrator, monitor
+
+**Aggregated State**:
+**Monitor Core** 基于某个 **Session** 内全部参与聚合的 **Agent Instance** 状态，按确定性优先级规则折算出的唯一顶层 **Primary State** 及其轻量健康摘要。
+_Avoid_: session status, rolled-up state, summary state, overall status
+
 ### Primary States
 
 **idle**:
