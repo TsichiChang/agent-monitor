@@ -30,6 +30,26 @@ _Avoid_: raw event, native hook, direct signal
 在原生执行回合收束时同步判定该回合属于工作完成（**finished**）还是等待用户回复（**waiting_input**）的可选语义判定组件；协议本身保持模型无关。
 _Avoid_: LLM judge, post-classifier, summary model
 
+**Adapter**:
+贴近特定 **Harness** 的轻量观测翻译组件，负责将原生信号转换为标准的 **Semantic Event** 与 **State Snapshot**，不各自维护完整规范状态机。
+_Avoid_: collector, plugin, driver, bridge
+
+**Monitor Core**:
+接收来自各 **Adapter** 的观测消息，并为每个 **Agent Instance** 执行唯一规范状态归约的中心处理层。
+_Avoid_: server, daemon, hub, controller
+
+**Semantic Event**:
+由 **Adapter** 上报的标准化单实例生命周期原语消息，作为驱动 **Monitor Core** 状态迁移的主要输入。
+_Avoid_: raw event, hook payload, notification
+
+**State Snapshot**:
+描述某个 **Agent Instance** 在某一时刻已知运行态的全量观测快照，用于中途接入重建、失联恢复与跨主态纠偏。
+_Avoid_: status dump, poll result, full state
+
+**Pending Blocker**:
+单个 **Agent Instance** 当前尚未解除的人类阻塞项（如待批权限或待答提问），用于在并发执行场景下界定 **waiting_input** 的持续边界。
+_Avoid_: pending request, lock, prompt
+
 ### Primary States
 
 **idle**:

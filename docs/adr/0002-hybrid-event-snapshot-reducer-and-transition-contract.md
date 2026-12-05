@@ -1,0 +1,19 @@
+# 采用混合事件/快照输入与中心高水位归约器定义单 Agent 状态机契约
+
+为解决跨 `claude`、`codex`、`agy`、`pi` 四端信号源异构（瞬时事件与粗粒度快照并存）以及非托管观测下的丢事件、多源乱序与并发阻塞问题，我们决定由 **Monitor Core** 持有每个 **Agent Instance** 唯一的规范状态机 Reducer，接收各 **Adapter** 翻译产出的标准 **Semantic Event** 与 **State Snapshot**；状态机采用“规范主路径 + 缺失中间事件宽容跃迁 + 单调高水位丢弃过期事件 + 快照语义不降级融合”的确定性归约模型，并将 **Turn-End Classifier** 与 `stale` 衰减边界统一收口在 **Monitor Core**。
+
+## Considered Options
+
+- **纯事件模式（Adapter 仅发 Semantic Event，禁用快照）**：放弃。`codex` `ThreadStatus`、`agy` `statusLine`、`claude` `sessions/<pid>.json` 天然产出状态快照，强行由各 **Adapter** 各自 diff 合成事件会大幅增加实现复杂度，并削弱中途接入重建与运行期中断兜底能力。
+- **纯快照模式（各 Adapter 自持状态机并仅推送终态）**：放弃。去重、高水位乱序保护、**Pending Blocker** 追踪、**Turn-End Classifier** 调度与 `stale` 衰减会在四端重复实现，极易产生跨 **Harness** 语义漂移。
+- **严格有限状态机（Strict Reject，拒绝缺失前置事件的迁移）**：放弃。在非托管多源观测下，中途接入或 Hook 丢失导致未见 `turn.started` 即收到 `input.requested`/`turn.ended` 是常态，拒收会把实例卡死在过期状态。
+- **固定重排缓冲（Reorder Buffer）或全量 Event Sourcing 重放**：放弃。短缓冲会给所有实时更新引入固定延迟且无法覆盖秒级慢 Hook；全量插回重放会导致状态闪回与重复通知。
+- **State Snapshot 无条件全量覆盖当前状态**：放弃。每 300ms 刷新的粗粒度快照（如 `statusLine`、`sessions/<pid>.json` 仅报 `busy`/`idle`）会持续抹掉精细 `State Reason`（如 `retrying`）并把同回合刚落定的 `finished (turn_completed)` 或 `waiting_input (awaiting_reply)` 回冲为 `idle`。
+- **在各 Adapter 本地调用 Turn-End Classifier**：放弃。不仅四端重复维护模型配置与超时降级，短命异步 Hook 进程也不适合同步等待模型返回，且难以统一处理新事件抢占。
+
+## Consequences
+
+- **职责清晰收口**：**Adapter** 保持极简，仅将原生信号翻译为最小生命周期 **Semantic Event** 原语、**State Snapshot** 与心跳；**Monitor Core** 统一实现规范状态机、**Turn-End Classifier** 调度（配合单调 `turn_generation` 丢弃被新事件抢占的过期分类结果）与 **Pending Blocker** 集合管理。
+- **宽容跃迁与可观测诊断**：缺失中间事件时 Reducer 直接确定性跃迁至目标态并记录 `skipped_intermediate` 诊断标记，保证永不卡死，同时保留规范主路径用于协议一致性测试与适配器盲区告警。
+- **高水位与快照协同纠偏**：通过 `event_id` 幂等去重、同源单调 `seq` 与跨源 `occurred_at`（配 `50ms` 并发抖动容忍窗口及源权威优先级/阶段序裁决）防御乱序；**State Snapshot** 负责冷启动基线、从 `stale` 复活与跨主态纠偏，但遵守“粗快照 `idle` 不回冲同回合 `finished (turn_completed)` / `waiting_input (awaiting_reply)`”与“同主态不降级精细 `State Reason`”两条保护原则。
+- **显式存活边界（`alive` vs `ended`）**：仅存活态（含 `finished (turn_completed)` 与存活交互态 `error`）会因失联/超时/PID 消失衰减为 `stale`；已终止态（`finished (exited)`、`finished (cancelled)`、确凿崩溃退出的 `error`）不再衰减为 `stale`，仅在显式 `--resume` 或协作唤醒时重返 `working`；进入 `stale` 的实例在收到有效新事件或活体快照时原地自愈复活。
