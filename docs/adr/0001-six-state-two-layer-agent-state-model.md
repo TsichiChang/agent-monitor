@@ -1,0 +1,18 @@
+# 采用六态二层模型与同步完成度判定表达 Agent 运行状态
+
+为解决跨 `claude`、`codex`、`agy`、`pi` 四端可观测粒度不对称以及初始四态（`idle / working / wait input / finished`）无法区分失败、非托管失联和自然语言追问的问题，我们决定采用「6 个规范 **Primary State**（`idle` / `working` / `waiting_input` / `finished` / `error` / `stale`）+ 可选规范 **State Reason**」的二层状态模型，其中 `finished` 覆盖本轮工作完成与实例结束且允许重入 `working`，并允许通过可选的同步 **Turn-End Classifier**（目标实现选用 `jev` 模型）在回合收束时精确区分 `finished` 与 `waiting_input`。
+
+## Considered Options
+
+- **维持初始四态扁平模型（`idle / working / wait input / finished`）**：放弃。四端调研证实执行失败（`StopFailure`、`systemError`、配额耗尽）与非托管失联（`SIGKILL`、通道断连）不可静默折叠进 `idle` 或 `finished`，否则会直接误导用户判断。
+- **单层大枚举平铺全部细分态**：放弃。四端观测盲区差异显著（如纯 Hook 模式缺工具审批、Pi Extension 缺自动重试事件），单层细枚举会导致跨端状态机抖动且放大多 Agent 聚合复杂度。
+- **将 `finished` 严格限定为不可逆实例终态、交互回合完成归入 `idle`**：放弃。日常多终端协作中交互式 TUI 回合结束后通常保持打开，监控面板需要一眼区分「刚完成待验收（`finished`）」与「未开工/被中断/等后台（`idle`）」，且多轮对话与会话 `--resume` 均要求 `finished` 能自然回到 `working`。
+- **回合结束先落态再异步修正（异步 Classifier）**：放弃。先落入 `finished` 再由异步模型拉回 `waiting_input` 会制造明显的状态抖动与误报通知；改为在 `working (classifying)` 窗口内同步判定，可保证单次确定性落态。
+- **将无报错证据的进程异常消失（`SIGKILL` / 直接关闭终端）归入 `error`**：放弃。OS 层无法可靠区分用户随手关闭终端窗口与 OOM 强杀，归入 `stale (process_lost)` 更忠实于非托管观测事实，仅在拿到确凿失败/崩溃证据时进入 `error`。
+
+## Consequences
+
+- **六态与规范 `reason` 契约**：所有规范状态与子原因均以本模型为基线；遇到某端观测盲区时，`Primary State` 保持稳定，`State Reason` 允许省略或回落为 `unknown`。
+- **`finished` 可重入与存活区分**：`finished` 同时承载「本轮工作已完成（`turn_completed`）」与「实例退出/主动取消（`exited` / `cancelled`）」，并允许通过下一轮指令、`resume` 或协作唤醒回到 `working`；下游 UI 与多 Agent 聚合需结合 `State Reason` 区分「仍存活待下一轮」与「已退出」。
+- **同步完成度判定与降级路径**：启用 **Turn-End Classifier** 时，原生回合结束先停留在 `working (classifying)`，判定返回后一次性落入 `finished (turn_completed)` 或 `waiting_input (awaiting_reply)`；未启用判定器、判定超时或判定异常时，直接沿默认纯 **Hard Signal** 路径落入 `finished (turn_completed)`，绝不阻塞状态机或误报 `error`。
+- **非人类等待不扩张顶层态**：限流重试（`retrying`）、上下文压缩（`compacting`）、同步子代理工具等待（`waiting_subagent`）保留在 `working`；自身回合暂歇但仍有异步后台任务（`waiting_background`）或协作休眠（`waiting_peer`）在单实例层面归入 `idle`，会话整体活跃度交由后续多 Agent 聚合规则统一计算。
