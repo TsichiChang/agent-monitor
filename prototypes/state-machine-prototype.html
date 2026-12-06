@@ -1,0 +1,2833 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Monitor — 跨 Harness 状态机与多 Agent 聚合原型（Throwaway Prototype）</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-subtle: #f1f5f9;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-soft: #64748b;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --accent-border: #bfdbfe;
+
+      --st-idle-bg: #f1f5f9;
+      --st-idle-fg: #334155;
+      --st-idle-bd: #cbd5e1;
+
+      --st-working-bg: #eff6ff;
+      --st-working-fg: #1d4ed8;
+      --st-working-bd: #93c5fd;
+
+      --st-waiting-bg: #fffbeb;
+      --st-waiting-fg: #b45309;
+      --st-waiting-bd: #fcd34d;
+
+      --st-finished-bg: #ecfdf5;
+      --st-finished-fg: #047857;
+      --st-finished-bd: #6ee7b7;
+
+      --st-error-bg: #fef2f2;
+      --st-error-fg: #b91c1c;
+      --st-error-bd: #fca5a5;
+
+      --st-stale-bg: #f5f3ff;
+      --st-stale-fg: #6d28d9;
+      --st-stale-bd: #c4b5fd;
+
+      --radius: 10px;
+      --radius-sm: 6px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      font-size: 14px;
+    }
+
+    .container {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 20px 24px 48px;
+    }
+
+    header {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 22px;
+      margin-bottom: 18px;
+    }
+
+    .header-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+
+    .title-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .tag-throwaway {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #fef3c7;
+      color: #92400e;
+      border: 1px solid #fde68a;
+    }
+
+    .question-box {
+      margin: 0;
+      color: var(--text-muted);
+      font-size: 13.5px;
+    }
+    .question-box strong { color: var(--text); }
+
+    .global-controls {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+
+    .toggle-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      color: var(--text);
+      cursor: pointer;
+      padding: 4px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+    }
+    .toggle-label input { accent-color: var(--accent); cursor: pointer; }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .btn:hover:not(:disabled) {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: #1d4ed8;
+      border-color: #1d4ed8;
+      color: #ffffff;
+    }
+    .btn-sm {
+      padding: 4px 9px;
+      font-size: 12px;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(420px, 500px) minmax(0, 1fr);
+      gap: 18px;
+      align-items: start;
+    }
+
+    @media (max-width: 1024px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 13px 16px;
+      border-bottom: 1px solid var(--border);
+      background: #fcfdff;
+    }
+    .panel-title {
+      font-size: 14px;
+      font-weight: 700;
+      margin: 0;
+    }
+    .panel-body { padding: 16px; }
+
+    /* Mode switcher (Guided vs Free-play) */
+    .mode-tabs {
+      display: flex;
+      gap: 4px;
+      background: var(--surface-subtle);
+      padding: 3px;
+      border-radius: var(--radius-sm);
+    }
+    .mode-tab {
+      border: none;
+      background: transparent;
+      padding: 5px 11px;
+      border-radius: 4px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+    .mode-tab.active {
+      background: var(--surface);
+      color: var(--accent);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+    }
+
+    /* Scenario tabs */
+    .scenario-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+    .scenario-tab {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-muted);
+      padding: 6px 10px;
+      border-radius: var(--radius-sm);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: left;
+    }
+    .scenario-tab:hover { border-color: var(--accent-border); color: var(--text); }
+    .scenario-tab.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .scenario-intro {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 11px 13px;
+      margin-bottom: 14px;
+      font-size: 13px;
+    }
+    .scenario-intro h3 {
+      margin: 0 0 6px;
+      font-size: 14px;
+      color: var(--text);
+    }
+    .scenario-intro p {
+      margin: 0 0 6px;
+      color: var(--text-muted);
+    }
+    .watch-callout {
+      font-size: 12.5px;
+      color: #1e40af;
+      background: #eff6ff;
+      border-left: 3px solid var(--accent);
+      padding: 6px 10px;
+      border-radius: 0 4px 4px 0;
+      margin-top: 8px;
+    }
+
+    .step-controls {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+
+    .step-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .step-btn {
+      width: 100%;
+      text-align: left;
+      padding: 9px 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      cursor: pointer;
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      font-family: inherit;
+    }
+    .step-btn:hover:not(:disabled) {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .step-btn.done {
+      background: #f8fafc;
+      border-color: #e2e8f0;
+      color: var(--text-soft);
+    }
+    .step-btn.next {
+      border-color: var(--accent);
+      background: #f8fbff;
+      box-shadow: 0 0 0 1px var(--accent-border);
+    }
+    .step-num {
+      flex: 0 0 22px;
+      height: 22px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      color: var(--text-muted);
+      font-size: 11.5px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-top: 1px;
+    }
+    .step-btn.next .step-num {
+      background: var(--accent);
+      color: #ffffff;
+    }
+    .step-btn.done .step-num {
+      background: #d1fae5;
+      color: #065f46;
+    }
+    .step-content { flex: 1; min-width: 0; }
+    .step-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 2px;
+    }
+    .step-btn.done .step-title { color: var(--text-soft); }
+    .step-meta {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .step-edge-tag {
+      display: inline-block;
+      margin-top: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: #fef3c7;
+      color: #92400e;
+    }
+
+    /* Free-play form */
+    .fp-section {
+      margin-bottom: 14px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .fp-section:last-child { border-bottom: none; margin-bottom: 0; padding-bottom: 0; }
+    .fp-section h4 {
+      margin: 0 0 8px;
+      font-size: 12.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-soft);
+    }
+    .fp-row {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .fp-field label {
+      display: block;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      margin-bottom: 3px;
+    }
+    .fp-field input, .fp-field select {
+      width: 100%;
+      padding: 6px 8px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      font-size: 12.5px;
+      font-family: inherit;
+      background: var(--surface);
+      color: var(--text);
+    }
+    .fp-btn-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    /* Right column: State display */
+    .right-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .change-banner {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: var(--radius);
+      padding: 12px 16px;
+    }
+    .change-banner-label {
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--accent);
+      margin-bottom: 4px;
+    }
+    .change-banner-text {
+      font-size: 13.5px;
+      color: var(--text);
+    }
+    .change-banner-detail {
+      margin-top: 4px;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    /* State badges */
+    .state-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .state-badge .reason {
+      font-weight: 500;
+      opacity: 0.85;
+    }
+    .st-idle { background: var(--st-idle-bg); color: var(--st-idle-fg); border-color: var(--st-idle-bd); }
+    .st-working { background: var(--st-working-bg); color: var(--st-working-fg); border-color: var(--st-working-bd); }
+    .st-waiting_input { background: var(--st-waiting-bg); color: var(--st-waiting-fg); border-color: var(--st-waiting-bd); }
+    .st-finished { background: var(--st-finished-bg); color: var(--st-finished-fg); border-color: var(--st-finished-bd); }
+    .st-error { background: var(--st-error-bg); color: var(--st-error-fg); border-color: var(--st-error-bd); }
+    .st-stale { background: var(--st-stale-bg); color: var(--st-stale-fg); border-color: var(--st-stale-bd); }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-size: 11.5px;
+      font-weight: 600;
+      background: var(--surface-subtle);
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+    }
+    .chip-warn { background: #fef3c7; color: #92400e; border-color: #fde68a; }
+    .chip-danger { background: #fee2e2; color: #991b1b; border-color: #fecaca; }
+    .chip-info { background: #eff6ff; color: #1e40af; border-color: #bfdbfe; }
+    .chip-ended { background: #f1f5f9; color: #64748b; border-color: #cbd5e1; text-decoration: line-through; }
+
+    /* Session Card */
+    .session-list {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .session-card {
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      background: var(--surface);
+      overflow: hidden;
+    }
+    .session-card.temp-session {
+      border-style: dashed;
+      border-color: #f59e0b;
+    }
+    .session-header {
+      padding: 12px 15px;
+      background: #f8fafc;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .session-title {
+      font-weight: 700;
+      font-size: 14px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .session-explanation {
+      margin-top: 5px;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+    .session-summary-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 8px 15px;
+      border-bottom: 1px solid var(--border);
+      background: #ffffff;
+      font-size: 12px;
+    }
+    .instance-tree {
+      padding: 12px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .instance-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      background: #ffffff;
+    }
+    .instance-card.just-updated {
+      border-color: var(--accent);
+      background: #fafcff;
+    }
+    .instance-card.auxiliary {
+      background: #fafafa;
+      border-style: dashed;
+    }
+    .instance-card.ended {
+      opacity: 0.82;
+    }
+    .inst-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+    .inst-name {
+      font-weight: 700;
+      font-size: 13.5px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .inst-id {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-soft);
+      font-weight: 400;
+    }
+    .inst-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-bottom: 4px;
+    }
+    .inst-diags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 6px;
+    }
+
+    /* Timeline log */
+    .log-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 290px;
+      overflow-y: auto;
+    }
+    .log-item {
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: #fcfdff;
+      font-size: 12.5px;
+    }
+    .log-item.dropped {
+      background: #fffbeb;
+      border-color: #fde68a;
+    }
+    .log-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-weight: 600;
+      margin-bottom: 2px;
+    }
+    .log-time {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-soft);
+      font-weight: 400;
+    }
+    .log-body { color: var(--text-muted); font-size: 12px; }
+
+    .empty-state {
+      text-align: center;
+      padding: 30px 16px;
+      color: var(--text-soft);
+      font-size: 13px;
+    }
+
+    .mono { font-family: var(--font-mono); font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="header-top">
+        <div class="title-group">
+          <h1>跨 Harness 状态机与多 Agent 聚合推演原型</h1>
+          <span class="tag-throwaway">Throwaway Prototype · Issue #10</span>
+        </div>
+        <button class="btn btn-sm" id="btn-reset-all">清空并重置状态</button>
+      </div>
+      <p class="question-box">
+        <strong>本原型验证结论（已定稿归档）：</strong>
+        基于 ADR-0001 / ADR-0002 / ADR-0003，通过 <strong>9 套场景（77 步）</strong>覆盖 <strong>claude / codex / agy / pi</strong> 全部 6 个主态、20 个子原因与多 Agent 边界。本版本已内置全部拍板修正：<code>error (alive)</code> 免疫任何 <code>idle</code> 快照洗白、<code>ended</code> 态免疫低权威残留快照诈尸、冷启动悬空父边自动合并、未绑定子节点 <strong>500ms 合并缓冲</strong>（超时回退原子重挂）、Root 按 <code>Esc</code> 消化历史子节点 <code>error</code>、无主对等组由存活队友完成新回合消化崩溃（试用策略）、以及 <code>has_degraded_nodes / attention_instances</code> 排除已消化历史失败节点。
+      </p>
+      <div class="global-controls">
+        <label class="toggle-label" title="开启后 turn.ended 先进入 working (classifying)，由 Turn-End Classifier 同步裁决 finished 或 waiting_input (awaiting_reply)">
+          <input type="checkbox" id="toggle-classifier" checked />
+          启用同步 Turn-End Classifier
+        </label>
+        <label class="toggle-label" title="已定稿默认开启：未拿到父边/父实例尚未到达的子节点先在 500ms 窗口内缓冲等待合并，超时再外发临时 Session">
+          <input type="checkbox" id="toggle-merge-buffer" checked />
+          500ms 延迟认亲合并缓冲（策略 #5 定稿）
+        </label>
+      </div>
+    </header>
+
+    <div class="layout">
+      <!-- Left: Walkthroughs + Free-play -->
+      <div class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">交互驱动面板</h2>
+          <div class="mode-tabs">
+            <button class="mode-tab active" data-mode="guided">四端场景推演</button>
+            <button class="mode-tab" data-mode="freeplay">自由触发事件</button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <!-- Guided mode -->
+          <div id="view-guided">
+            <div class="scenario-tabs" id="scenario-tabs"></div>
+            <div class="scenario-intro" id="scenario-intro"></div>
+            <div class="step-controls">
+              <button class="btn btn-primary btn-sm" id="btn-next-step">执行下一步</button>
+              <button class="btn btn-sm" id="btn-run-all">一键跑完本场景</button>
+              <button class="btn btn-sm" id="btn-reset-scenario">重置本场景</button>
+            </div>
+            <div class="step-list" id="step-list"></div>
+          </div>
+
+          <!-- Free-play mode -->
+          <div id="view-freeplay" style="display:none;">
+            <div class="fp-section">
+              <h4>1. 目标 Agent Instance</h4>
+              <div class="fp-row">
+                <div class="fp-field">
+                  <label>选择已有实例</label>
+                  <select id="fp-instance-select"></select>
+                </div>
+                <div class="fp-field">
+                  <label>或新实例 ID / Harness</label>
+                  <div style="display:flex; gap:6px;">
+                    <input id="fp-new-id" placeholder="如 claude:main-1" value="claude:sandbox-1" />
+                    <select id="fp-harness" style="width:92px;">
+                      <option value="claude">claude</option>
+                      <option value="codex">codex</option>
+                      <option value="agy">agy</option>
+                      <option value="pi">pi</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+              <div class="fp-row">
+                <div class="fp-field">
+                  <label>信号源权威级别</label>
+                  <select id="fp-source">
+                    <option value="daemon">daemon / extension / acp（权威 3）</option>
+                    <option value="hook">hook（权威 2）</option>
+                    <option value="poller">file_watcher / poller（权威 1）</option>
+                  </select>
+                </div>
+                <div class="fp-field">
+                  <label>时间偏移（ms，负数模拟迟到乱序）</label>
+                  <input id="fp-time-offset" type="number" value="100" />
+                </div>
+              </div>
+              <div class="fp-row">
+                <div class="fp-field">
+                  <label>可选父实例 ID / Group ID</label>
+                  <div style="display:flex; gap:6px;">
+                    <input id="fp-parent-id" placeholder="parent_instance_id" />
+                    <input id="fp-group-id" placeholder="group_id" />
+                  </div>
+                </div>
+                <div class="fp-field">
+                  <label>参与度 / Blocker ID</label>
+                  <div style="display:flex; gap:6px;">
+                    <select id="fp-participation">
+                      <option value="participant">participant</option>
+                      <option value="auxiliary">auxiliary</option>
+                    </select>
+                    <input id="fp-blocker-id" placeholder="blocker_id" value="perm-1" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="fp-section">
+              <h4>2. 实例与回合生命周期</h4>
+              <div class="fp-btn-grid">
+                <button class="btn btn-sm" data-fp="instance.started">instance.started</button>
+                <button class="btn btn-sm" data-fp="turn.started">turn.started</button>
+                <button class="btn btn-sm" data-fp="turn.activity">turn.activity</button>
+                <button class="btn btn-sm" data-fp="turn.ended">turn.ended</button>
+                <button class="btn btn-sm" data-fp="turn.interrupted">turn.interrupted (Esc)</button>
+                <button class="btn btn-sm" data-fp="idle.waiting_bg">idle (waiting_background)</button>
+                <button class="btn btn-sm" data-fp="idle.waiting_peer">idle (waiting_peer)</button>
+                <button class="btn btn-sm" data-fp="instance.exited">instance.ended (exited)</button>
+                <button class="btn btn-sm" data-fp="instance.cancelled">instance.ended (cancelled)</button>
+              </div>
+            </div>
+
+            <div class="fp-section">
+              <h4>3. 运行子态 / 人类阻塞 / 判定器</h4>
+              <div class="fp-btn-grid">
+                <button class="btn btn-sm" data-fp="retry.started">retry.started</button>
+                <button class="btn btn-sm" data-fp="compact.started">compact.started</button>
+                <button class="btn btn-sm" data-fp="subagent_wait.started">subagent_wait.started</button>
+                <button class="btn btn-sm" data-fp="input.perm">input.requested (权限)</button>
+                <button class="btn btn-sm" data-fp="input.question">input.requested (提问)</button>
+                <button class="btn btn-sm" data-fp="input.auth">input.requested (登录/信任)</button>
+                <button class="btn btn-sm" data-fp="input.resolved">input.resolved</button>
+                <button class="btn btn-sm" data-fp="classifier.finished">Classifier → finished</button>
+                <button class="btn btn-sm" data-fp="classifier.awaiting">Classifier → awaiting_reply</button>
+                <button class="btn btn-sm" data-fp="classifier.timeout">Classifier → timeout 降级</button>
+              </div>
+            </div>
+
+            <div class="fp-section">
+              <h4>4. 异常 / 失联 / 粗快照 / 拓扑补绑</h4>
+              <div class="fp-btn-grid">
+                <button class="btn btn-sm" data-fp="error.alive">error (quota, alive)</button>
+                <button class="btn btn-sm" data-fp="error.fatal">error (runtime, fatal)</button>
+                <button class="btn btn-sm" data-fp="stale.timeout">stale (heartbeat_timeout)</button>
+                <button class="btn btn-sm" data-fp="stale.process_lost">stale (process_lost)</button>
+                <button class="btn btn-sm" data-fp="snap.working">粗快照 working (unknown)</button>
+                <button class="btn btn-sm" data-fp="snap.idle">粗快照 idle (unknown)</button>
+                <button class="btn btn-sm" data-fp="topology.explicit">topology.linked (explicit)</button>
+                <button class="btn btn-sm" data-fp="topology.heuristic">topology.linked (heuristic)</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: Live Monitor Core State -->
+      <div class="right-stack">
+        <div class="change-banner" id="change-banner">
+          <div class="change-banner-label">最近一次状态变化</div>
+          <div class="change-banner-text">尚未输入任何事件。请从左侧点击任意场景步骤或自由按钮开始推演。</div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Monitor Core 当前视图（Sessions &amp; Agent Instances）</h2>
+            <span class="mono" id="clock-display">t = 0 ms</span>
+          </div>
+          <div class="panel-body">
+            <div class="session-list" id="session-list"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">事件归约与诊断轨迹（最新在顶）</h2>
+            <span class="mono" id="event-count">0 events</span>
+          </div>
+          <div class="panel-body">
+            <div class="log-list" id="log-list"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- PORTABLE PURE MODULE: MonitorCore (Zero DOM / Zero UI dependencies)   -->
+  <!-- ===================================================================== -->
+  <script id="monitor-core-module">
+    const MonitorCore = (() => {
+      const JITTER_WINDOW_MS = 50;
+      const MERGE_BUFFER_MS = 500;
+
+      const SOURCE_AUTHORITY = {
+        daemon: 3,
+        extension: 3,
+        acp: 3,
+        hook: 2,
+        file_watcher: 1,
+        poller: 1,
+        system: 3,
+      };
+
+      const STAGE_RANK = {
+        'state.snapshot': 0,
+        'instance.started': 1,
+        'turn.started': 2,
+        'turn.activity': 3,
+        'retry.started': 3,
+        'retry.ended': 3,
+        'compact.started': 3,
+        'compact.ended': 3,
+        'subagent_wait.started': 3,
+        'subagent_wait.ended': 3,
+        'input.requested': 4,
+        'input.resolved': 5,
+        'turn.interrupted': 6,
+        'idle.entered': 6,
+        'turn.ended': 7,
+        'classifier.result': 8,
+        'error.occurred': 9,
+        'instance.ended': 10,
+        'stale.detected': 11,
+        'topology.linked': 99,
+      };
+
+      function createEngine(options = {}) {
+        const state = {
+          config: {
+            classifierEnabled: options.classifierEnabled ?? true,
+            mergeBufferMs: options.mergeBufferMs ?? MERGE_BUFFER_MS,
+          },
+          clockMs: 0,
+          eventSeq: 0,
+          instances: {},   // instance_id -> InstanceState
+          sessions: {},    // session_id -> SessionState
+          sessionOrder: [],
+          logs: [],
+          lastChange: null,
+        };
+
+        function setConfig(patch) {
+          Object.assign(state.config, patch);
+          recomputeAllSessions();
+        }
+
+        function addDiag(inst, code, detail, at) {
+          inst.diagnostics.push({ code, detail, at });
+        }
+
+        function getAuthority(source) {
+          return SOURCE_AUTHORITY[source] ?? 2;
+        }
+
+        function findSessionByGroup(harness, groupId) {
+          if (!groupId) return null;
+          for (const sid of state.sessionOrder) {
+            const s = state.sessions[sid];
+            if (s && s.harness === harness && s.group_id === groupId) return s;
+          }
+          return null;
+        }
+
+        function ensureSessionForNewInstance(inst, meta = {}) {
+          // 1. Explicit fork always starts an independent Session
+          if (meta.forked_from && !meta.parent_instance_id) {
+            const sid = `sess:${inst.instance_id}`;
+            state.sessions[sid] = {
+              session_id: sid,
+              harness: inst.harness,
+              root_instance_id: inst.instance_id,
+              group_id: meta.group_id || null,
+              temporary: false,
+              member_ids: [inst.instance_id],
+              aggregated: null,
+            };
+            state.sessionOrder.push(sid);
+            inst.session_id = sid;
+            return;
+          }
+
+          // 2. Known parent -> join parent's Session
+          if (meta.parent_instance_id && state.instances[meta.parent_instance_id]) {
+            const parent = state.instances[meta.parent_instance_id];
+            const sess = state.sessions[parent.session_id];
+            inst.session_id = sess.session_id;
+            if (!sess.member_ids.includes(inst.instance_id)) {
+              sess.member_ids.push(inst.instance_id);
+            }
+            if (meta.group_id && !sess.group_id) {
+              sess.group_id = meta.group_id;
+            }
+            return;
+          }
+
+          // 3. Collaboration Group match
+          if (meta.group_id) {
+            const existing = findSessionByGroup(inst.harness, meta.group_id);
+            if (existing) {
+              inst.session_id = existing.session_id;
+              if (!existing.member_ids.includes(inst.instance_id)) {
+                existing.member_ids.push(inst.instance_id);
+              }
+              return;
+            }
+            if (meta.rootless_group) {
+              const sid = `group:${inst.harness}:${meta.group_id}`;
+              state.sessions[sid] = {
+                session_id: sid,
+                harness: inst.harness,
+                root_instance_id: null,
+                group_id: meta.group_id,
+                temporary: false,
+                member_ids: [inst.instance_id],
+                aggregated: null,
+              };
+              state.sessionOrder.push(sid);
+              inst.session_id = sid;
+              return;
+            }
+          }
+
+          // 4. New Session anchored by this instance (or buffered temporary if delayed-discovery / pending-parent child)
+          const needsBuffer = Boolean(meta.temporary_unlinked || (meta.parent_instance_id && !state.instances[meta.parent_instance_id]));
+          const sid = `sess:${inst.instance_id}`;
+          state.sessions[sid] = {
+            session_id: sid,
+            harness: inst.harness,
+            root_instance_id: inst.instance_id,
+            group_id: meta.group_id || null,
+            temporary: needsBuffer,
+            buffered: needsBuffer && state.config.mergeBufferMs > 0,
+            buffered_until: needsBuffer && state.config.mergeBufferMs > 0 ? (meta._at ?? state.clockMs) + state.config.mergeBufferMs : null,
+            member_ids: [inst.instance_id],
+            aggregated: null,
+          };
+          state.sessionOrder.push(sid);
+          inst.session_id = sid;
+        }
+
+        function flushExpiredMergeBuffers(nowMs) {
+          for (const sid of state.sessionOrder) {
+            const s = state.sessions[sid];
+            if (s && s.buffered && s.buffered_until != null && nowMs >= s.buffered_until) {
+              s.buffered = false;
+              s.buffered_until = null;
+            }
+          }
+        }
+
+        function createInstance(instanceId, harness, meta = {}, at = 0) {
+          const inst = {
+            instance_id: instanceId,
+            harness: harness || 'claude',
+            label: meta.label || instanceId,
+            session_id: null,
+            parent_instance_id: meta.parent_instance_id || null,
+            parent_confidence: meta.parent_instance_id ? (meta.link_confidence || 'explicit') : null,
+            group_id: meta.group_id || null,
+            role: meta.role || null,
+            participation: meta.participation || 'participant',
+            forked_from: meta.forked_from || null,
+            state: 'idle',
+            reason: 'initialized',
+            lifecycle: 'alive',
+            pending_blockers: {},
+            turn_generation: 0,
+            classifier_pending: null,
+            last_turn_started_at: null,
+            last_turn_completed_at: null,
+            last_interrupted_at: null,
+            ended_error_at: null,
+            parent_lost: false,
+            high_watermark: {
+              occurred_at: -Infinity,
+              source_authority: 0,
+              stage_rank: -1,
+              seq_by_stream: {},
+            },
+            seen_event_ids: new Set(),
+            last_seen_at: at,
+            diagnostics: [],
+          };
+          state.instances[instanceId] = inst;
+          ensureSessionForNewInstance(inst, { ...meta, _at: at });
+
+          // Bug #5 fix (validated): reconcile any earlier children waiting for this parent
+          for (const other of Object.values(state.instances)) {
+            if (other.instance_id !== instanceId && other.parent_instance_id === instanceId && other.session_id !== inst.session_id) {
+              const wasBuffered = Boolean(state.sessions[other.session_id]?.buffered);
+              applyTopologyLink(other, {
+                parent_instance_id: instanceId,
+                link_confidence: other.parent_confidence || 'explicit',
+              }, at);
+              addDiag(other, wasBuffered ? 'buffer_silent_merged' : 'pending_parent_reconciled',
+                wasBuffered
+                  ? `500ms 缓冲命中：父实例 ${instanceId} 到达后静默合并（零闪烁）`
+                  : `父实例 ${instanceId} 延迟到达，自动原子合并进其 Session`,
+                at);
+            }
+          }
+          return inst;
+        }
+
+        function wouldCreateCycle(childId, proposedParentId) {
+          if (childId === proposedParentId) return true;
+          let cursor = proposedParentId;
+          const visited = new Set([childId]);
+          while (cursor) {
+            if (visited.has(cursor)) return true;
+            visited.add(cursor);
+            const node = state.instances[cursor];
+            cursor = node ? node.parent_instance_id : null;
+          }
+          return false;
+        }
+
+        function collectSubtreeIds(rootId) {
+          const result = [rootId];
+          const queue = [rootId];
+          while (queue.length > 0) {
+            const curr = queue.shift();
+            for (const inst of Object.values(state.instances)) {
+              if (inst.parent_instance_id === curr && !result.includes(inst.instance_id)) {
+                result.push(inst.instance_id);
+                queue.push(inst.instance_id);
+              }
+            }
+          }
+          return result;
+        }
+
+        function markOrphanedChildren(parentInst, at) {
+          for (const inst of Object.values(state.instances)) {
+            if (inst.parent_instance_id === parentInst.instance_id && inst.lifecycle === 'alive') {
+              if (!inst.parent_lost) {
+                inst.parent_lost = true;
+                addDiag(inst, 'parent_lost', `父实例 ${parentInst.label} 已进入 ${parentInst.state} (${parentInst.reason})，子节点保留在原 Session 继续驱动聚合`, at);
+              }
+            }
+          }
+        }
+
+        function clearOrphanFlagForChildren(parentInst) {
+          for (const inst of Object.values(state.instances)) {
+            if (inst.parent_instance_id === parentInst.instance_id && inst.parent_lost) {
+              inst.parent_lost = false;
+            }
+          }
+        }
+
+        function applyTopologyLink(inst, ev, at) {
+          const notes = [];
+          const incomingConf = ev.link_confidence || 'explicit';
+
+          if (ev.group_id) {
+            inst.group_id = ev.group_id;
+            const sess = state.sessions[inst.session_id];
+            if (sess && !sess.group_id) {
+              sess.group_id = ev.group_id;
+              notes.push(`原 Session 原地挂载 Collaboration Group "${ev.group_id}"`);
+            }
+          }
+
+          if (ev.parent_instance_id) {
+            const parent = state.instances[ev.parent_instance_id];
+            if (!parent) {
+              addDiag(inst, 'parent_not_found', `待关联父实例 ${ev.parent_instance_id} 尚未出现`, at);
+              notes.push(`父实例 ${ev.parent_instance_id} 尚不存在，暂挂待绑定`);
+              return notes;
+            }
+
+            // Confidence check: explicit > heuristic
+            if (inst.parent_instance_id && inst.parent_confidence === 'explicit' && incomingConf === 'heuristic') {
+              addDiag(inst, 'lower_confidence_link_ignored', `拒绝 heuristic 边覆盖已有的 explicit 父边 (${inst.parent_instance_id})`, at);
+              notes.push(`低置信度 heuristic 边被拒绝（保留 explicit 父节点 ${inst.parent_instance_id}）`);
+              return notes;
+            }
+
+            // Cycle detection
+            if (wouldCreateCycle(inst.instance_id, ev.parent_instance_id)) {
+              addDiag(inst, 'cycle_rejected', `拒绝成环边：${inst.instance_id} -> ${ev.parent_instance_id}`, at);
+              notes.push(`检测到拓扑成环，拒绝挂载 ${inst.instance_id} -> ${ev.parent_instance_id}`);
+              return notes;
+            }
+
+            inst.parent_instance_id = ev.parent_instance_id;
+            inst.parent_confidence = incomingConf;
+
+            // Atomic reparent & merge if currently in a different Session
+            const oldSessId = inst.session_id;
+            const targetSessId = parent.session_id;
+            if (oldSessId !== targetSessId) {
+              const oldSess = state.sessions[oldSessId];
+              const targetSess = state.sessions[targetSessId];
+              const subtree = collectSubtreeIds(inst.instance_id);
+              for (const mid of subtree) {
+                const m = state.instances[mid];
+                m.session_id = targetSessId;
+                if (!targetSess.member_ids.includes(mid)) {
+                  targetSess.member_ids.push(mid);
+                }
+                if (oldSess) {
+                  oldSess.member_ids = oldSess.member_ids.filter((id) => id !== mid);
+                }
+              }
+              if (oldSess && oldSess.member_ids.length === 0) {
+                const wasBuffered = Boolean(oldSess.buffered);
+                delete state.sessions[oldSessId];
+                state.sessionOrder = state.sessionOrder.filter((id) => id !== oldSessId);
+                notes.push(wasBuffered
+                  ? `500ms 合并缓冲命中：零闪烁静默并入 ${targetSessId}`
+                  : `原子重挂并合并：临时 Session ${oldSessId} 合并进 ${targetSessId}`);
+              } else {
+                notes.push(`子树 ${subtree.join(', ')} 重挂至 Session ${targetSessId}`);
+              }
+            } else {
+              notes.push(`确认派生边 ${inst.label} -> ${parent.label} (${incomingConf})`);
+            }
+          }
+
+          return notes;
+        }
+
+        function preemptClassifierIfPending(inst, at, byType) {
+          if (inst.classifier_pending) {
+            const oldGen = inst.classifier_pending.generation;
+            inst.classifier_pending = null;
+            inst.turn_generation += 1;
+            addDiag(inst, 'classifier_preempted', `收到 ${byType}，抢占 gen=${oldGen} 的判定窗口，递增至 gen=${inst.turn_generation}`, at);
+          }
+        }
+
+        function setPrimaryState(inst, nextState, nextReason, nextLifecycle) {
+          const prev = `${inst.state} (${inst.reason})`;
+          inst.state = nextState;
+          inst.reason = nextReason || 'unknown';
+          if (nextLifecycle) inst.lifecycle = nextLifecycle;
+          const curr = `${inst.state} (${inst.reason})`;
+          return { changed: prev !== curr, prev, curr };
+        }
+
+        function computeSessionAggregation(sess) {
+          const members = sess.member_ids.map((id) => state.instances[id]).filter(Boolean);
+          const root = sess.root_instance_id ? state.instances[sess.root_instance_id] : null;
+          const participants = members.filter((m) => m.participation !== 'auxiliary');
+          const auxiliaries = members.filter((m) => m.participation === 'auxiliary');
+
+          const counts = { idle: 0, working: 0, waiting_input: 0, finished: 0, error: 0, stale: 0 };
+          for (const m of members) {
+            counts[m.state] = (counts[m.state] || 0) + 1;
+          }
+
+          // Digest watermarks:
+          // - With Root (Boundary #2 B): turn.started, finished (turn_completed), OR turn.interrupted (Esc)
+          // - Rootless group (Boundary #3 Option 2): any surviving participant completing a turn after the crash
+          const rootDigestWatermark = root
+            ? Math.max(root.last_turn_started_at ?? -1, root.last_turn_completed_at ?? -1, root.last_interrupted_at ?? -1)
+            : -1;
+          const peerDigestWatermark = !root
+            ? Math.max(-1, ...participants.filter((m) => m.lifecycle === 'alive').map((m) => m.last_turn_completed_at ?? -1))
+            : -1;
+
+          function isUndigestedEndedError(m) {
+            if (m.lifecycle !== 'ended' || m.state !== 'error') return false;
+            if (root) {
+              if (m.instance_id === root.instance_id) return true;
+              return (m.ended_error_at ?? 0) > rootDigestWatermark;
+            }
+            return (m.ended_error_at ?? 0) > peerDigestWatermark;
+          }
+
+          // Boundary #4 (validated): attention_instances and has_degraded_nodes exclude digested historical ended errors
+          const attention = [];
+          for (const m of members) {
+            const isAuxWaiting = m.participation === 'auxiliary' && m.lifecycle === 'alive' && m.state === 'waiting_input';
+            const isPartIssue = m.participation !== 'auxiliary' && (
+              (m.lifecycle === 'alive' && (m.state === 'waiting_input' || m.state === 'error' || m.state === 'stale')) ||
+              isUndigestedEndedError(m)
+            );
+            if (isAuxWaiting || isPartIssue) {
+              attention.push({ instance_id: m.instance_id, label: m.label, state: m.state, reason: m.reason });
+            }
+          }
+
+          const hasAliveNonRootParticipants = participants.some((m) => (!root || m.instance_id !== root.instance_id) && m.lifecycle === 'alive');
+          const hasDegradedNodes = participants.some((m) =>
+            (m.lifecycle === 'alive' && (m.state === 'error' || m.state === 'stale')) ||
+            isUndigestedEndedError(m)
+          ) || (root ? (root.state === 'error' || root.state === 'stale' || (root.lifecycle === 'ended' && hasAliveNonRootParticipants)) : false);
+
+          // Priority 1: waiting_input (any alive participant OR auxiliary exception!)
+          const waitingNodes = [
+            ...participants.filter((m) => m.lifecycle === 'alive' && m.state === 'waiting_input'),
+            ...auxiliaries.filter((m) => m.lifecycle === 'alive' && m.state === 'waiting_input'),
+          ];
+          if (waitingNodes.length > 0) {
+            const names = waitingNodes.map((n) => `${n.label}${n.participation === 'auxiliary' ? ' [Auxiliary 例外冒泡]' : ''}`).join('、');
+            return {
+              state: 'waiting_input',
+              root_state: root ? root.state : null,
+              counts_by_state: counts,
+              has_degraded_nodes: hasDegradedNodes,
+              attention_instances: attention,
+              explanation: `规则 1（人类阻塞最高优先）：${names} 正等待人类介入。`,
+            };
+          }
+
+          // Priority 2: working (any alive participant; auxiliary ignored!)
+          const workingNodes = participants.filter((m) => m.lifecycle === 'alive' && m.state === 'working');
+          if (workingNodes.length > 0) {
+            const names = workingNodes.map((n) => n.label).join('、');
+            const degNote = hasDegradedNodes ? '（伴随降级/故障节点，已记录 has_degraded_nodes）' : '';
+            return {
+              state: 'working',
+              root_state: root ? root.state : null,
+              counts_by_state: counts,
+              has_degraded_nodes: hasDegradedNodes,
+              attention_instances: attention,
+              explanation: `规则 2（推进优先）：${names} 仍在自主推进${degNote}。`,
+            };
+          }
+
+          // Priority 3a: undigested error
+          const rootIsError = root && root.state === 'error';
+          const alivePartError = participants.filter((m) => m.lifecycle === 'alive' && m.state === 'error');
+          const undigestedEndedErrors = participants.filter(isUndigestedEndedError);
+
+          if (rootIsError || alivePartError.length > 0 || undigestedEndedErrors.length > 0) {
+            const culprits = [
+              ...(rootIsError ? [root] : []),
+              ...alivePartError,
+              ...undigestedEndedErrors,
+            ];
+            const uniqueNames = [...new Set(culprits.map((c) => `${c.label}(${c.reason})`))].join('、');
+            return {
+              state: 'error',
+              root_state: root ? root.state : null,
+              counts_by_state: counts,
+              has_degraded_nodes: true,
+              attention_instances: attention,
+              explanation: `规则 3a（全员停止推进且存在未消化 error）：${uniqueNames}。`,
+            };
+          }
+
+          // Priority 3b: stale (root or any alive participant)
+          const staleNodes = participants.filter((m) => m.lifecycle === 'alive' && m.state === 'stale');
+          if ((root && root.state === 'stale') || staleNodes.length > 0) {
+            const names = [...new Set([...(root && root.state === 'stale' ? [root] : []), ...staleNodes].map((n) => n.label))].join('、');
+            return {
+              state: 'stale',
+              root_state: root ? root.state : null,
+              counts_by_state: counts,
+              has_degraded_nodes: true,
+              attention_instances: attention,
+              explanation: `规则 3b（无推进且无未消化 error，但存在失联节点）：${names}。`,
+            };
+          }
+
+          // Priority 3c: finished vs idle
+          if (root) {
+            const aggState = root.state === 'finished' ? 'finished' : 'idle';
+            const auxWorking = auxiliaries.filter((m) => m.lifecycle === 'alive' && m.state === 'working');
+            const auxNote = auxWorking.length > 0 ? `（已隔离活跃 Auxiliary：${auxWorking.map((a) => a.label).join('、')}）` : '';
+            return {
+              state: aggState,
+              root_state: root.state,
+              counts_by_state: counts,
+              has_degraded_nodes: hasDegradedNodes,
+              attention_instances: attention,
+              explanation: `规则 3c（全员静默收束，以 Root Instance ${root.label} 自身状态 ${root.state} 为准）${auxNote}。`,
+            };
+          }
+
+          // Rootless Collaboration Group: alive finished > idle; if all ended as finished -> finished
+          const hasAliveFinished = participants.some((m) => m.lifecycle === 'alive' && m.state === 'finished');
+          const allEndedFinished = participants.length > 0 && participants.every((m) => m.lifecycle === 'ended' && m.state === 'finished');
+          const aggState = (hasAliveFinished || allEndedFinished) ? 'finished' : 'idle';
+          return {
+            state: aggState,
+            root_state: null,
+            counts_by_state: counts,
+            has_degraded_nodes: hasDegradedNodes,
+            attention_instances: attention,
+            explanation: `规则 3c（无主对等协作组，finished > idle，已终止非活跃节点不误拉起）→ ${aggState}。`,
+          };
+        }
+
+        function recomputeAllSessions() {
+          for (const sid of state.sessionOrder) {
+            const sess = state.sessions[sid];
+            if (sess) sess.aggregated = computeSessionAggregation(sess);
+          }
+        }
+
+        function dispatch(rawEvent) {
+          state.eventSeq += 1;
+          const ev = { ...rawEvent };
+          const occurredAt = ev.occurred_at != null ? ev.occurred_at : (state.clockMs + 100);
+          if (occurredAt > state.clockMs) state.clockMs = occurredAt;
+          flushExpiredMergeBuffers(state.clockMs);
+          const eventId = ev.event_id || `ev-${state.eventSeq}`;
+          const source = ev.source || 'daemon';
+          const authority = getAuthority(source);
+          const stageRank = STAGE_RANK[ev.type] ?? 3;
+
+          let inst = state.instances[ev.instance_id];
+          let autoCreated = false;
+          if (!inst) {
+            inst = createInstance(ev.instance_id, ev.harness || 'claude', {
+              label: ev.label || ev.instance_id,
+              parent_instance_id: ev.parent_instance_id,
+              link_confidence: ev.link_confidence,
+              group_id: ev.group_id,
+              role: ev.role,
+              participation: ev.participation,
+              forked_from: ev.forked_from,
+              rootless_group: ev.rootless_group,
+              temporary_unlinked: ev.temporary_unlinked,
+            }, occurredAt);
+            autoCreated = true;
+            if (ev.type !== 'instance.started' && ev.type !== 'state.snapshot') {
+              addDiag(inst, 'skipped_intermediate', `未见 instance.started 即收到 ${ev.type}，宽容建态并直接跃迁`, occurredAt);
+            }
+          }
+
+          // 1. Idempotency check
+          if (inst.seen_event_ids.has(eventId)) {
+            addDiag(inst, 'duplicate_event', `重复 event_id=${eventId}，幂等忽略`, occurredAt);
+            const record = {
+              id: state.eventSeq,
+              at: occurredAt,
+              instance_id: inst.instance_id,
+              label: inst.label,
+              type: ev.type,
+              source,
+              dropped: true,
+              summary: `幂等丢弃重复事件 ${eventId}`,
+              detail: ev.note || '',
+            };
+            state.logs.unshift(record);
+            state.lastChange = { ...record, updatedInstanceId: inst.instance_id };
+            return record;
+          }
+          inst.seen_event_ids.add(eventId);
+
+          // 2. topology.linked is independent of state high-watermark
+          if (ev.type === 'topology.linked') {
+            const notes = applyTopologyLink(inst, ev, occurredAt);
+            recomputeAllSessions();
+            const record = {
+              id: state.eventSeq,
+              at: occurredAt,
+              instance_id: inst.instance_id,
+              label: inst.label,
+              type: ev.type,
+              source,
+              dropped: false,
+              summary: notes.join('；') || '拓扑无变更',
+              detail: ev.note || '',
+            };
+            state.logs.unshift(record);
+            state.lastChange = { ...record, updatedInstanceId: inst.instance_id };
+            return record;
+          }
+
+          // 3. classifier.result uses turn_generation, not high-watermark
+          if (ev.type === 'classifier.result') {
+            const expectedGen = ev.turn_generation != null ? ev.turn_generation : inst.turn_generation;
+            if (!inst.classifier_pending || inst.classifier_pending.generation !== expectedGen) {
+              addDiag(inst, 'stale_classifier_dropped', `丢弃过期 Classifier 结果（携带 gen=${expectedGen}，当前 gen=${inst.turn_generation}）`, occurredAt);
+              const record = {
+                id: state.eventSeq,
+                at: occurredAt,
+                instance_id: inst.instance_id,
+                label: inst.label,
+                type: ev.type,
+                source,
+                dropped: true,
+                summary: `Turn-End Classifier 结果已过期（gen=${expectedGen} ≠ 当前 ${inst.turn_generation}），直接丢弃不回滚`,
+                detail: ev.note || '',
+              };
+              state.logs.unshift(record);
+              state.lastChange = { ...record, updatedInstanceId: inst.instance_id };
+              return record;
+            }
+            inst.classifier_pending = null;
+            let transition;
+            if (ev.outcome === 'awaiting_reply') {
+              transition = setPrimaryState(inst, 'waiting_input', 'awaiting_reply', 'alive');
+            } else {
+              transition = setPrimaryState(inst, 'finished', 'turn_completed', 'alive');
+              inst.last_turn_completed_at = occurredAt;
+              if (ev.outcome === 'timeout' || ev.outcome === 'error') {
+                addDiag(inst, 'classifier_fallback', `Turn-End Classifier ${ev.outcome}，安全降级回纯硬信号路径 finished (turn_completed)`, occurredAt);
+              }
+            }
+            inst.last_seen_at = Math.max(inst.last_seen_at, occurredAt);
+            recomputeAllSessions();
+            const record = {
+              id: state.eventSeq,
+              at: occurredAt,
+              instance_id: inst.instance_id,
+              label: inst.label,
+              type: `${ev.type} (${ev.outcome})`,
+              source,
+              dropped: false,
+              summary: `${inst.label}: ${transition.prev} → ${transition.curr}`,
+              detail: ev.note || '',
+            };
+            state.logs.unshift(record);
+            state.lastChange = { ...record, updatedInstanceId: inst.instance_id };
+            return record;
+          }
+
+          // 4. Same-stream monotonic seq check
+          if (ev.stream_id && ev.seq != null) {
+            const lastSeq = inst.high_watermark.seq_by_stream[ev.stream_id] ?? -1;
+            if (ev.seq <= lastSeq) {
+              addDiag(inst, 'ignored_stale_event', `同流 ${ev.stream_id} 乱序 seq=${ev.seq} <= ${lastSeq}，已丢弃`, occurredAt);
+              const record = {
+                id: state.eventSeq,
+                at: occurredAt,
+                instance_id: inst.instance_id,
+                label: inst.label,
+                type: ev.type,
+                source,
+                dropped: true,
+                summary: `丢弃同源旧 seq 事件（seq=${ev.seq} ≤ ${lastSeq}）`,
+                detail: ev.note || '',
+              };
+              state.logs.unshift(record);
+              state.lastChange = { ...record, updatedInstanceId: inst.instance_id };
+              return record;
+            }
+            inst.high_watermark.seq_by_stream[ev.stream_id] = ev.seq;
+          }
+
+          // 5. Cross-source high-watermark + 50ms jitter window arbitration
+          const hw = inst.high_watermark;
+          if (hw.occurred_at !== -Infinity && ev.type !== 'instance.heartbeat') {
+            if (occurredAt < hw.occurred_at - JITTER_WINDOW_MS) {
+              addDiag(inst, 'ignored_stale_event', `过期事件 ${ev.type} (${occurredAt}ms < 高水位 ${hw.occurred_at}ms - 50ms)，已丢弃`, occurredAt);
+              const record = {
+                id: state.eventSeq,
+                at: occurredAt,
+                instance_id: inst.instance_id,
+                label: inst.label,
+                type: ev.type,
+                source,
+                dropped: true,
+                summary: `单调高水位丢弃过期事件 ${ev.type}（落后 ${hw.occurred_at - occurredAt}ms > 50ms 窗口）`,
+                detail: ev.note || '',
+              };
+              state.logs.unshift(record);
+              state.lastChange = { ...record, updatedInstanceId: inst.instance_id };
+              return record;
+            }
+            if (occurredAt <= hw.occurred_at && ev.type !== 'state.snapshot') {
+              const lowerAuth = authority < hw.source_authority;
+              const sameAuthLowerStage = authority === hw.source_authority && stageRank < hw.stage_rank;
+              if (lowerAuth || sameAuthLowerStage) {
+                addDiag(inst, 'ignored_stale_event', `50ms 并发窗口裁决：${source}(权威${authority}) 低于当前高水位(权威${hw.source_authority})，丢弃 ${ev.type}`, occurredAt);
+                const record = {
+                  id: state.eventSeq,
+                  at: occurredAt,
+                  instance_id: inst.instance_id,
+                  label: inst.label,
+                  type: ev.type,
+                  source,
+                  dropped: true,
+                  summary: `50ms 并发窗口裁决丢弃低权威/低阶段事件 ${ev.type} (${source})`,
+                  detail: ev.note || '',
+                };
+                state.logs.unshift(record);
+                state.lastChange = { ...record, updatedInstanceId: inst.instance_id };
+                return record;
+              }
+            }
+          }
+
+          // Apply inline topology metadata if provided on started/snapshot
+          if (ev.group_id && !inst.group_id) {
+            applyTopologyLink(inst, { group_id: ev.group_id }, occurredAt);
+          }
+
+          // Self-heal from stale on any valid non-stale event
+          const wasStale = inst.state === 'stale';
+          if (wasStale && ev.type !== 'stale.detected') {
+            addDiag(inst, 'self_healed_from_stale', `收到 ${ev.type}，从 stale 原地自愈复活`, occurredAt);
+            clearOrphanFlagForChildren(inst);
+          }
+
+          let summary = '';
+          let prev = `${inst.state} (${inst.reason})`;
+
+          // 6. Event-specific transition rules
+          switch (ev.type) {
+            case 'instance.started': {
+              const t = setPrimaryState(inst, 'idle', 'initialized', 'alive');
+              summary = `${inst.label}: 实例启动 → ${t.curr}`;
+              break;
+            }
+            case 'turn.started': {
+              const wasEnded = inst.lifecycle === 'ended';
+              const wasPreempted = Boolean(inst.classifier_pending);
+              preemptClassifierIfPending(inst, occurredAt, ev.type);
+              if (!wasPreempted) inst.turn_generation += 1;
+              inst.last_turn_started_at = occurredAt;
+              inst.pending_blockers = {};
+              if (wasEnded) {
+                addDiag(inst, 'resumed_from_ended', `从已终止态 ${prev} 经新一轮/--resume 复活`, occurredAt);
+              }
+              const t = setPrimaryState(inst, 'working', 'running', 'alive');
+              summary = `${inst.label}: ${t.prev} → ${t.curr} (gen=${inst.turn_generation})${wasEnded ? ' [已从 ended 复活]' : ''}`;
+              break;
+            }
+            case 'turn.activity': {
+              const blockerList = Object.values(inst.pending_blockers);
+              const hasNamedBlocker = blockerList.some((b) => !b.anonymous);
+              if (inst.state === 'waiting_input' && hasNamedBlocker) {
+                addDiag(inst, 'pending_blocker_protected', `并行工具活跃事件未清除具名 Pending Blocker（${blockerList.map((b) => b.id).join(', ')}）`, occurredAt);
+                summary = `${inst.label}: 收到并行 turn.activity，但具名 Pending Blocker 仍未解除 → 保持 waiting_input (${inst.reason})`;
+              } else {
+                if (inst.state === 'waiting_input') {
+                  inst.pending_blockers = {};
+                }
+                if (inst.state === 'idle' || inst.state === 'finished' || inst.state === 'error') {
+                  addDiag(inst, 'skipped_intermediate', `未见 turn.started 直接收到 turn.activity，宽容跃迁至 working`, occurredAt);
+                  inst.turn_generation += 1;
+                  inst.last_turn_started_at = occurredAt;
+                }
+                preemptClassifierIfPending(inst, occurredAt, ev.type);
+                const nextReason = inst.state === 'working' && inst.reason !== 'classifying' ? inst.reason : 'running';
+                const t = setPrimaryState(inst, 'working', nextReason, 'alive');
+                summary = `${inst.label}: 活跃推进 → ${t.curr}`;
+              }
+              break;
+            }
+            case 'retry.started': {
+              preemptClassifierIfPending(inst, occurredAt, ev.type);
+              const t = setPrimaryState(inst, 'working', 'retrying', 'alive');
+              summary = `${inst.label}: ${t.prev} → ${t.curr}`;
+              break;
+            }
+            case 'retry.ended':
+            case 'compact.ended':
+            case 'subagent_wait.ended': {
+              const t = setPrimaryState(inst, 'working', 'running', 'alive');
+              summary = `${inst.label}: ${t.prev} → ${t.curr}`;
+              break;
+            }
+            case 'compact.started': {
+              preemptClassifierIfPending(inst, occurredAt, ev.type);
+              const t = setPrimaryState(inst, 'working', 'compacting', 'alive');
+              summary = `${inst.label}: ${t.prev} → ${t.curr}`;
+              break;
+            }
+            case 'subagent_wait.started': {
+              preemptClassifierIfPending(inst, occurredAt, ev.type);
+              const t = setPrimaryState(inst, 'working', 'waiting_subagent', 'alive');
+              summary = `${inst.label}: ${t.prev} → ${t.curr}`;
+              break;
+            }
+            case 'input.requested': {
+              if (!autoCreated && inst.state !== 'working' && inst.state !== 'waiting_input') {
+                addDiag(inst, 'skipped_intermediate', `在 ${inst.state} 下未见 turn.started 即收到 input.requested，宽容跃迁`, occurredAt);
+              }
+              preemptClassifierIfPending(inst, occurredAt, ev.type);
+              const bid = ev.blocker_id || '__anon__';
+              inst.pending_blockers[bid] = {
+                id: bid,
+                reason: ev.reason || 'permission_approval',
+                anonymous: !ev.blocker_id,
+              };
+              const t = setPrimaryState(inst, 'waiting_input', ev.reason || 'permission_approval', 'alive');
+              summary = `${inst.label}: ${t.prev} → ${t.curr}${ev.blocker_id ? ` [blocker=${ev.blocker_id}]` : ' [匿名阻塞]'}`;
+              break;
+            }
+            case 'input.resolved': {
+              const bid = ev.blocker_id || '__anon__';
+              if (ev.blocker_id && inst.pending_blockers[ev.blocker_id]) {
+                delete inst.pending_blockers[ev.blocker_id];
+              } else if (!ev.blocker_id) {
+                delete inst.pending_blockers['__anon__'];
+              }
+              const remaining = Object.values(inst.pending_blockers);
+              if (remaining.length > 0) {
+                const t = setPrimaryState(inst, 'waiting_input', remaining[0].reason, 'alive');
+                summary = `${inst.label}: 解除 ${bid}，但仍有 ${remaining.length} 个未决阻塞 → 保持 ${t.curr}`;
+              } else {
+                const t = setPrimaryState(inst, 'working', 'running', 'alive');
+                summary = `${inst.label}: Pending Blockers 清空 → ${t.curr}`;
+              }
+              break;
+            }
+            case 'turn.ended': {
+              if (!autoCreated && inst.state === 'idle') {
+                addDiag(inst, 'skipped_intermediate', `未见 turn.started 即收到 turn.ended，宽容跃迁`, occurredAt);
+              }
+              inst.pending_blockers = {};
+              if (state.config.classifierEnabled && !ev.skip_classifier) {
+                inst.classifier_pending = { generation: inst.turn_generation, started_at: occurredAt };
+                const t = setPrimaryState(inst, 'working', 'classifying', 'alive');
+                summary = `${inst.label}: 原生回合结束 → 进入同步判定窗口 ${t.curr} (gen=${inst.turn_generation})`;
+              } else {
+                inst.classifier_pending = null;
+                inst.last_turn_completed_at = occurredAt;
+                const t = setPrimaryState(inst, 'finished', 'turn_completed', 'alive');
+                summary = `${inst.label}: ${t.prev} → ${t.curr}（纯硬信号路径）`;
+              }
+              break;
+            }
+            case 'turn.interrupted': {
+              preemptClassifierIfPending(inst, occurredAt, ev.type);
+              inst.pending_blockers = {};
+              inst.last_interrupted_at = occurredAt;
+              const t = setPrimaryState(inst, 'idle', 'user_interrupted', 'alive');
+              summary = `${inst.label}: ${t.prev} → ${t.curr}`;
+              break;
+            }
+            case 'idle.entered': {
+              preemptClassifierIfPending(inst, occurredAt, ev.type);
+              inst.pending_blockers = {};
+              const t = setPrimaryState(inst, 'idle', ev.reason || 'waiting_background', 'alive');
+              summary = `${inst.label}: ${t.prev} → ${t.curr}`;
+              break;
+            }
+            case 'error.occurred': {
+              preemptClassifierIfPending(inst, occurredAt, ev.type);
+              const fatal = Boolean(ev.fatal);
+              if (fatal) {
+                inst.pending_blockers = {};
+                inst.ended_error_at = occurredAt;
+              }
+              const t = setPrimaryState(inst, 'error', ev.reason || 'runtime_error', fatal ? 'ended' : 'alive');
+              if (fatal) markOrphanedChildren(inst, occurredAt);
+              summary = `${inst.label}: ${t.prev} → ${t.curr} [${fatal ? 'ended/fatal' : 'alive'}]`;
+              break;
+            }
+            case 'instance.ended': {
+              preemptClassifierIfPending(inst, occurredAt, ev.type);
+              inst.pending_blockers = {};
+              if (ev.reason === 'crashed') {
+                inst.ended_error_at = occurredAt;
+                const t = setPrimaryState(inst, 'error', 'runtime_error', 'ended');
+                markOrphanedChildren(inst, occurredAt);
+                summary = `${inst.label}: ${t.prev} → ${t.curr} [crashed/ended]`;
+              } else {
+                const t = setPrimaryState(inst, 'finished', ev.reason || 'exited', 'ended');
+                markOrphanedChildren(inst, occurredAt);
+                summary = `${inst.label}: ${t.prev} → ${t.curr} [ended]`;
+              }
+              break;
+            }
+            case 'stale.detected': {
+              if (inst.lifecycle === 'ended') {
+                addDiag(inst, 'ended_immune_to_stale', `已终止态 ${inst.state} (${inst.reason}) 免疫 stale 衰减`, occurredAt);
+                summary = `${inst.label}: 已处于 ended 态，免疫 stale 衰减（保持 ${prev}）`;
+              } else {
+                preemptClassifierIfPending(inst, occurredAt, ev.type);
+                const t = setPrimaryState(inst, 'stale', ev.reason || 'heartbeat_timeout', 'alive');
+                markOrphanedChildren(inst, occurredAt);
+                summary = `${inst.label}: ${t.prev} → ${t.curr}`;
+              }
+              break;
+            }
+            case 'state.snapshot': {
+              const snapState = ev.state;
+              const snapReason = ev.reason || 'unknown';
+              const snapLifecycle = ev.lifecycle || (snapState === 'finished' && (snapReason === 'exited' || snapReason === 'cancelled') ? 'ended' : 'alive');
+
+              // Rule 1: Cold start / self-heal from stale
+              if (autoCreated || wasStale) {
+                if (snapState === 'waiting_input') {
+                  const bid = ev.blocker_id || '__anon__';
+                  inst.pending_blockers[bid] = { id: bid, reason: snapReason, anonymous: !ev.blocker_id };
+                }
+                const t = setPrimaryState(inst, snapState, snapReason, snapLifecycle);
+                summary = `${inst.label}: 快照基线建态/复活 → ${t.curr}`;
+                break;
+              }
+
+              // Bug #6 fix (validated): ended instances reject low-authority lingering idle snapshots
+              if (inst.lifecycle === 'ended' && authority <= 1 && snapState === 'idle') {
+                addDiag(inst, 'ended_blocked_lingering_snapshot', `已终止态 ${inst.state} (${inst.reason}) 拒绝低权威残留文件快照 ${snapState}`, occurredAt);
+                summary = `${inst.label}: 快照保护拦截！已终止态拒绝低权威残留文件 idle 快照诈尸（保持 ${inst.state} (${inst.reason})）`;
+                break;
+              }
+
+              // Rule 3: Same primary state -> never downgrade specific reason to unknown
+              if (snapState === inst.state) {
+                if (snapReason === 'unknown' && inst.reason !== 'unknown') {
+                  addDiag(inst, 'snapshot_preserved_reason', `粗快照 ${snapState} (unknown) 保留原有精细 State Reason: ${inst.reason}`, occurredAt);
+                  summary = `${inst.label}: 同主态粗快照不降级精细 reason → 保持 ${inst.state} (${inst.reason})`;
+                } else {
+                  const t = setPrimaryState(inst, snapState, snapReason, snapLifecycle);
+                  summary = `${inst.label}: 快照同步同主态 → ${t.curr}`;
+                }
+                break;
+              }
+
+              // Bug #1 fix (validated): NO idle snapshot may clear error (alive); requires effective work/interrupt/end
+              if (inst.state === 'error' && inst.lifecycle === 'alive' && snapState === 'idle') {
+                addDiag(inst, 'snapshot_blocked_rollback', `拒绝快照 ${snapState} (${snapReason}) 洗白活跃 error (${inst.reason})，须有真实推进/中断/退出信号`, occurredAt);
+                summary = `${inst.label}: 快照保护拦截！静止快照 ${snapState} (${snapReason}) 不得洗白活跃 error (${inst.reason})`;
+                break;
+              }
+
+              // Rule 2: Cross primary state reconciliation with rollback protection
+              const isCoarseIdle = snapState === 'idle' && (snapReason === 'unknown' || snapReason === 'waiting_peer' || authority <= 1);
+              const isProtectedTurnConclusion =
+                (inst.state === 'finished' && inst.reason === 'turn_completed') ||
+                (inst.state === 'waiting_input' && inst.reason === 'awaiting_reply');
+
+              if (isCoarseIdle && isProtectedTurnConclusion) {
+                addDiag(inst, 'snapshot_blocked_rollback', `粗快照 ${snapState} (${snapReason}) 被拦截：禁止回冲 ${inst.state} (${inst.reason})`, occurredAt);
+                summary = `${inst.label}: 快照保护拦截！粗快照 ${snapState} (${snapReason}) 不得回冲 ${inst.state} (${inst.reason})`;
+                break;
+              }
+
+              // Otherwise accept snapshot correction (e.g. Esc interrupt fallback busy -> idle)
+              preemptClassifierIfPending(inst, occurredAt, ev.type);
+              if (snapState === 'idle') inst.pending_blockers = {};
+              if (snapState === 'waiting_input' && Object.keys(inst.pending_blockers).length === 0) {
+                const bid = ev.blocker_id || '__anon__';
+                inst.pending_blockers[bid] = { id: bid, reason: snapReason, anonymous: !ev.blocker_id };
+              }
+              const t = setPrimaryState(inst, snapState, snapReason, snapLifecycle);
+              summary = `${inst.label}: 跨主态快照纠偏 ${t.prev} → ${t.curr}`;
+              break;
+            }
+            case 'instance.heartbeat': {
+              summary = `${inst.label}: 刷新心跳 last_seen_at=${occurredAt}ms（保持 ${prev}）`;
+              break;
+            }
+            default: {
+              summary = `未知事件 ${ev.type}`;
+            }
+          }
+
+          // Update high watermark (non-heartbeat)
+          if (ev.type !== 'instance.heartbeat') {
+            if (occurredAt > hw.occurred_at) {
+              hw.occurred_at = occurredAt;
+              hw.source_authority = authority;
+              hw.stage_rank = stageRank;
+            } else if (occurredAt === hw.occurred_at) {
+              if (authority > hw.source_authority || (authority === hw.source_authority && stageRank > hw.stage_rank)) {
+                hw.source_authority = authority;
+                hw.stage_rank = stageRank;
+              }
+            }
+          }
+          inst.last_seen_at = Math.max(inst.last_seen_at, occurredAt);
+
+          recomputeAllSessions();
+
+          const record = {
+            id: state.eventSeq,
+            at: occurredAt,
+            instance_id: inst.instance_id,
+            label: inst.label,
+            type: ev.type,
+            source,
+            dropped: false,
+            summary,
+            detail: ev.note || '',
+          };
+          state.logs.unshift(record);
+          state.lastChange = { ...record, updatedInstanceId: inst.instance_id };
+          return record;
+        }
+
+        function reset() {
+          state.clockMs = 0;
+          state.eventSeq = 0;
+          state.instances = {};
+          state.sessions = {};
+          state.sessionOrder = [];
+          state.logs = [];
+          state.lastChange = null;
+        }
+
+        return {
+          state,
+          setConfig,
+          dispatch,
+          reset,
+          recomputeAllSessions,
+        };
+      }
+
+      return { createEngine, SOURCE_AUTHORITY, JITTER_WINDOW_MS };
+    })();
+
+    if (typeof module !== 'undefined' && module.exports) {
+      module.exports = MonitorCore;
+    }
+  </script>
+
+  <!-- ===================================================================== -->
+  <!-- SCENARIOS & THIN UI SHELL (Throwaway Interactive Walkthroughs)        -->
+  <!-- ===================================================================== -->
+  <script id="prototype-ui">
+    const SCENARIOS = [
+      {
+        id: 'claude-single',
+        tab: '1. Claude 单实例与盲区兜底',
+        title: 'Claude Code：重试保护 + 并发权限阻塞 + 同步判定器抢占 + Esc 中断兜底',
+        desc: '模拟 Claude Code 的 Hooks + Transcript + sessions/<pid>.json 混合流：验证粗快照不降级 retrying、具名 Pending Blocker 防并行工具误清、Turn-End Classifier 同步判定与抢占保护，以及标准 Hooks 盲区下靠快照挽救 Esc 中断。',
+        watchFor: '重点观察：步骤 4 粗快照不抹掉 retrying；步骤 6 并行工具不误清权限阻塞；步骤 10 粗快照 idle 不回冲 awaiting_reply；步骤 13 过期判定结果被 turn_generation 丢弃；步骤 14 快照兜底 Esc 中断。',
+        steps: [
+          {
+            title: 'SessionStart：启动 Claude 交互会话',
+            meta: 'Hooks · instance.started → idle (initialized)',
+            event: { instance_id: 'claude:main-1', harness: 'claude', label: 'Claude Main', type: 'instance.started', source: 'hook', occurred_at: 1000 },
+          },
+          {
+            title: 'UserPromptSubmit：用户提交任务',
+            meta: 'Hooks · turn.started → working (running)',
+            event: { instance_id: 'claude:main-1', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 1200 },
+          },
+          {
+            title: 'Transcript 发现 API 429 限流重试',
+            meta: 'file_watcher · retry.started → working (retrying)',
+            event: { instance_id: 'claude:main-1', harness: 'claude', type: 'retry.started', source: 'file_watcher', occurred_at: 2000 },
+          },
+          {
+            title: 'sessions/<pid>.json 300ms 粗快照上报 busy (unknown)',
+            meta: 'poller · state.snapshot(working/unknown) → 验证规则 3 不降级 retrying',
+            edge: '快照规则 3',
+            event: { instance_id: 'claude:main-1', harness: 'claude', type: 'state.snapshot', state: 'working', reason: 'unknown', source: 'poller', occurred_at: 2300 },
+          },
+          {
+            title: 'PermissionRequest：受控 Bash 命令等待审批',
+            meta: 'Hooks · input.requested (blocker_id=perm-bash-1) → waiting_input',
+            event: { instance_id: 'claude:main-1', harness: 'claude', type: 'input.requested', reason: 'permission_approval', blocker_id: 'perm-bash-1', source: 'hook', occurred_at: 3000 },
+          },
+          {
+            title: '另一只读并行工具完成触发 PostToolUse',
+            meta: 'Hooks · turn.activity → 验证具名 Pending Blocker 不被误清',
+            edge: '并发阻塞保护',
+            event: { instance_id: 'claude:main-1', harness: 'claude', type: 'turn.activity', source: 'hook', occurred_at: 3150 },
+          },
+          {
+            title: '人类批准 Bash 权限',
+            meta: 'Hooks · input.resolved (perm-bash-1) → 回到 working (running)',
+            event: { instance_id: 'claude:main-1', harness: 'claude', type: 'input.resolved', blocker_id: 'perm-bash-1', source: 'hook', occurred_at: 5000 },
+          },
+          {
+            title: 'Stop Hook：Agent 输出反问句并结束本轮',
+            meta: 'Hooks · turn.ended → 进入 working (classifying) 避免先闪绿再变黄',
+            edge: '同步判定无抖动',
+            event: { instance_id: 'claude:main-1', harness: 'claude', type: 'turn.ended', source: 'hook', occurred_at: 6200 },
+          },
+          {
+            title: 'Turn-End Classifier 返回：awaiting_reply',
+            meta: 'Monitor Core · classifier.result → 一次性落入 waiting_input (awaiting_reply)',
+            event: { instance_id: 'claude:main-1', harness: 'claude', type: 'classifier.result', outcome: 'awaiting_reply', turn_generation: 1, source: 'system', occurred_at: 6500 },
+          },
+          {
+            title: 'sessions/<pid>.json 轮询上报 status: idle',
+            meta: 'poller · state.snapshot(idle/unknown) → 验证规则 2 不回冲 awaiting_reply',
+            edge: '快照规则 2 防回冲',
+            event: { instance_id: 'claude:main-1', harness: 'claude', type: 'state.snapshot', state: 'idle', reason: 'unknown', source: 'poller', occurred_at: 6800 },
+          },
+          {
+            title: '用户回复后进入第 2 轮并再次触发 Stop（进入 classifying）',
+            meta: 'Hooks · 先 turn.started (gen=2) 后立即模拟进入 classifying',
+            multiEvents: [
+              { instance_id: 'claude:main-1', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 8000 },
+              { instance_id: 'claude:main-1', harness: 'claude', type: 'turn.ended', source: 'hook', occurred_at: 9000 },
+            ],
+          },
+          {
+            title: '判定未返回前用户迅速追发第 3 轮指令（抢占判定）',
+            meta: 'Hooks · turn.started → 抢占 gen=2 判定窗口，递增至 gen=3',
+            edge: 'turn_generation 抢占',
+            event: { instance_id: 'claude:main-1', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 9120 },
+          },
+          {
+            title: '第 2 轮迟到的 Classifier 结果到达（gen=2）',
+            meta: 'Monitor Core · classifier.result(gen=2) → 因代次过期直接丢弃！',
+            edge: '防迟到覆盖',
+            event: { instance_id: 'claude:main-1', harness: 'claude', type: 'classifier.result', outcome: 'finished', turn_generation: 2, source: 'system', occurred_at: 9400 },
+          },
+          {
+            title: '用户按下 Esc 中断（Hooks 完全盲区，靠 sessions/<pid>.json 翻回 idle）',
+            meta: 'poller · state.snapshot(idle/unknown) → 挽救免于卡死在 working',
+            edge: 'Claude Esc 盲区兜底',
+            event: { instance_id: 'claude:main-1', harness: 'claude', type: 'state.snapshot', state: 'idle', reason: 'unknown', source: 'poller', occurred_at: 10200 },
+          },
+        ],
+      },
+      {
+        id: 'claude-subagent',
+        tab: '2. 延迟发现与子节点 Error 退场',
+        title: 'Claude Subagent：延迟发现临时建组 → 原子重挂 + 历史子节点 Error 退场边界',
+        desc: '检验 ADR-0003 两项核心规则：① 子代理先于父边 meta.json 到达时，零缓冲建临时 Session 再经 topology.linked 原子合并；② 同步子节点失败被 Root 消化 vs 后台子节点事后崩溃 vs Root 按 Esc 中断的边界。',
+        watchFor: '重点观察：步骤 2-4 体验「零缓冲临时 Session → 原子合并」的视觉体感；步骤 5-6 子节点死后顶层仍保 working 且 Root 完成后消化 error；步骤 8 后台子节点在 Root 暂停后死去触发顶层 error；步骤 9 对比「Esc 中断」是否应消化 error。',
+        steps: [
+          {
+            title: 'Root 启动并开始第 1 轮工作',
+            meta: 'claude-root · started → working (running)',
+            multiEvents: [
+              { instance_id: 'claude:root', harness: 'claude', label: 'Claude Root', type: 'instance.started', source: 'hook', occurred_at: 1000 },
+              { instance_id: 'claude:root', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 1100 },
+            ],
+          },
+          {
+            title: 'Subagent-1 先上报事件，但 meta.json 父边尚未读到（进入 500ms 合并缓冲）',
+            meta: 'claude-sub-1 · 策略 #5 定稿：500ms 窗口内暂不外发独立卡片，等待父边静默合并',
+            edge: '500ms 合并缓冲',
+            multiEvents: [
+              { instance_id: 'claude:sub-1', harness: 'claude', label: 'Subagent-1 (Research)', type: 'instance.started', temporary_unlinked: true, source: 'hook', occurred_at: 1500 },
+              { instance_id: 'claude:sub-1', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 1520 },
+            ],
+          },
+          {
+            title: 'Subagent-1 在缓冲窗口内触发权限审批（t=1700ms ≤ 2000ms）',
+            meta: 'claude-sub-1 · 记为 waiting_input，仍在 500ms 合并缓冲内等待父边',
+            event: { instance_id: 'claude:sub-1', harness: 'claude', type: 'input.requested', reason: 'permission_approval', blocker_id: 'sub-perm-1', source: 'hook', occurred_at: 1700 },
+          },
+          {
+            title: '400ms 后读到 meta.json → 发射 topology.linked(explicit)',
+            meta: 'Monitor Core · 命中 500ms 合并缓冲，零闪烁静默并入 Root Session，顶层立即冒泡 waiting_input！',
+            edge: '零闪烁静默合并',
+            event: { instance_id: 'claude:sub-1', harness: 'claude', type: 'topology.linked', parent_instance_id: 'claude:root', link_confidence: 'explicit', source: 'file_watcher', occurred_at: 1900 },
+          },
+          {
+            title: '审批通过后，Subagent-1 执行失败崩溃（fatal error），Root 仍在推进',
+            meta: '验证：Root 仍 working 时顶层不翻红，仅标 has_degraded_nodes',
+            edge: 'working 优先于局部 error',
+            multiEvents: [
+              { instance_id: 'claude:sub-1', harness: 'claude', type: 'input.resolved', blocker_id: 'sub-perm-1', source: 'hook', occurred_at: 2500 },
+              { instance_id: 'claude:sub-1', harness: 'claude', type: 'error.occurred', reason: 'api_error', fatal: true, source: 'file_watcher', occurred_at: 3000 },
+            ],
+          },
+          {
+            title: 'Root 吸收失败结果并顺利完成第 1 轮（finished / turn_completed）',
+            meta: '验证：Subagent-1 失败时间 (3000ms) < Root 完成时间 (4200ms) → 历史 error 自动退场，顶层绿灯 finished！',
+            edge: '已消化 error 退场',
+            multiEvents: [
+              { instance_id: 'claude:root', harness: 'claude', type: 'turn.ended', skip_classifier: true, source: 'hook', occurred_at: 4200 },
+            ],
+          },
+          {
+            title: '第 2 轮：Root 派发异步后台 Subagent-2，自身暂歇进入 idle (waiting_background)',
+            meta: 'Root 暂歇 idle，Subagent-2 活跃 → 顶层由 Subagent-2 拉起为 working',
+            multiEvents: [
+              { instance_id: 'claude:root', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 5000 },
+              { instance_id: 'claude:sub-2', harness: 'claude', label: 'Subagent-2 (Async BG)', type: 'instance.started', parent_instance_id: 'claude:root', source: 'hook', occurred_at: 5100 },
+              { instance_id: 'claude:sub-2', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 5120 },
+              { instance_id: 'claude:root', harness: 'claude', type: 'idle.entered', reason: 'waiting_background', source: 'hook', occurred_at: 5300 },
+            ],
+          },
+          {
+            title: '后台 Subagent-2 在 Root 静默后崩溃（ended error）',
+            meta: '验证：崩溃时间 (6000ms) > Root 最近 turn.started (5000ms) → 顶层翻红 error 告警！',
+            edge: '未消化后台崩溃暴露',
+            event: { instance_id: 'claude:sub-2', harness: 'claude', type: 'error.occurred', reason: 'runtime_error', fatal: true, source: 'file_watcher', occurred_at: 6000 },
+          },
+          {
+            title: '【定稿验证 #2】用户对 Root 按 Esc 中断（idle / user_interrupted）',
+            meta: '验证定稿规则：Esc 推进消化水位，一并消化此前已崩溃的后台子节点，顶层回到 idle（且清除告警角标）',
+            edge: 'Esc 消化历史 error',
+            event: { instance_id: 'claude:root', harness: 'claude', type: 'turn.interrupted', source: 'hook', occurred_at: 6500 },
+          },
+          {
+            title: '用户开启第 3 轮修复并完成',
+            meta: 'turn.started (7000ms) → turn.ended (8000ms) → 历史 Subagent-2 error 自动退场，顶层归于 finished',
+            multiEvents: [
+              { instance_id: 'claude:root', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 7000 },
+              { instance_id: 'claude:root', harness: 'claude', type: 'turn.ended', skip_classifier: true, source: 'hook', occurred_at: 8000 },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'codex-orphan',
+        tab: '3. Codex 多级树、乱序与孤儿节点',
+        title: 'Codex CLI：多级 Subagent + 内部噪音折叠 + 迟到 Hook 丢弃 + Root 强杀孤儿留存',
+        desc: '模拟 Codex 共享 app-server Daemon + 异步 Hooks + flock 探活：验证内部 compact 子代理折叠为父 Reason、二级子代理审批冒泡、迟到 Hook 丢弃，以及 Root 被 SIGKILL 变 stale 时存活子代理作为孤儿继续驱动聚合。',
+        watchFor: '重点观察：步骤 4 迟到 120ms 的异步 Hook 被高水位丢弃；步骤 6 Root 被 SIGKILL 后变成 stale，但 Subagent-1 仍留在原 Session（标记 parent_lost）并维持顶层 working；步骤 7 Subagent-1 退出后顶层才落为 stale；步骤 8 Root 自愈。',
+        steps: [
+          {
+            title: 'Codex Root 启动并开始工作（内部 compact 代理已由 Adapter 折叠为 compacting）',
+            meta: 'Daemon · started → working (running) → compact.started → compact.ended',
+            multiEvents: [
+              { instance_id: 'codex:root', harness: 'codex', label: 'Codex Root', type: 'instance.started', source: 'daemon', occurred_at: 1000 },
+              { instance_id: 'codex:root', harness: 'codex', type: 'turn.started', source: 'daemon', occurred_at: 1100 },
+              { instance_id: 'codex:root', harness: 'codex', type: 'compact.started', source: 'daemon', occurred_at: 1300 },
+              { instance_id: 'codex:root', harness: 'codex', type: 'compact.ended', source: 'daemon', occurred_at: 1500 },
+            ],
+          },
+          {
+            title: '派生二级树：Root → Sub-1 (depth 1) → Sub-2 (depth 2)',
+            meta: 'Daemon · thread_spawn_edges 精准挂载三层拓扑',
+            multiEvents: [
+              { instance_id: 'codex:sub-1', harness: 'codex', label: 'Sub-1 (Implementer)', type: 'instance.started', parent_instance_id: 'codex:root', source: 'daemon', occurred_at: 1800 },
+              { instance_id: 'codex:sub-1', harness: 'codex', type: 'turn.started', source: 'daemon', occurred_at: 1820 },
+              { instance_id: 'codex:sub-2', harness: 'codex', label: 'Sub-2 (Test Runner)', type: 'instance.started', parent_instance_id: 'codex:sub-1', source: 'daemon', occurred_at: 2000 },
+              { instance_id: 'codex:sub-2', harness: 'codex', type: 'turn.started', source: 'daemon', occurred_at: 2020 },
+            ],
+          },
+          {
+            title: '深层 Sub-2 触发 Patch 审批（waitingOnApproval）',
+            meta: 'Daemon · input.requested → 跨越两级直接把顶层拉升为 waiting_input',
+            event: { instance_id: 'codex:sub-2', harness: 'codex', type: 'input.requested', reason: 'permission_approval', blocker_id: 'patch-9', source: 'daemon', occurred_at: 2500 },
+          },
+          {
+            title: '慢速 async Hook 迟到 120ms 上报 PreToolUse (turn.activity)',
+            meta: 'Hook (occurred_at=2380ms) · 超过 50ms 抖动窗口 → 高水位丢弃，不冲掉 waiting_input',
+            edge: '单调高水位防乱序',
+            event: { instance_id: 'codex:sub-2', harness: 'codex', type: 'turn.activity', source: 'hook', occurred_at: 2380 },
+          },
+          {
+            title: '审批通过，Sub-2 完成并正常退出（finished / exited）',
+            meta: 'Sub-2 进入 ended，不再参与后续聚合',
+            multiEvents: [
+              { instance_id: 'codex:sub-2', harness: 'codex', type: 'input.resolved', blocker_id: 'patch-9', source: 'daemon', occurred_at: 3200 },
+              { instance_id: 'codex:sub-2', harness: 'codex', type: 'instance.ended', reason: 'exited', source: 'daemon', occurred_at: 3600 },
+            ],
+          },
+          {
+            title: 'Root 进程被 SIGKILL（flock 释放且无 SessionEnd），但 Sub-1 仍存活执行',
+            meta: '验证：Root → stale (process_lost)，Sub-1 标 parent_lost 留原 Session，顶层保持 working + has_degraded_nodes！',
+            edge: 'Q5 暂定：孤儿保留原 Session',
+            event: { instance_id: 'codex:root', harness: 'codex', type: 'stale.detected', reason: 'process_lost', source: 'poller', occurred_at: 4200 },
+          },
+          {
+            title: '孤儿 Sub-1 执行完毕正常退出（finished / exited）',
+            meta: '验证：再无活跃推进节点且 Root 为 stale → 顶层自然浮现 stale 提醒用户！',
+            event: { instance_id: 'codex:sub-1', harness: 'codex', type: 'instance.ended', reason: 'exited', source: 'daemon', occurred_at: 5000 },
+          },
+          {
+            title: '对已退出的 Sub-1 误报心跳超时（stale.detected）',
+            meta: '验证 ADR-0002：ended 态免疫 stale 衰减',
+            edge: 'ended 免疫 stale',
+            event: { instance_id: 'codex:sub-1', harness: 'codex', type: 'stale.detected', reason: 'heartbeat_timeout', source: 'poller', occurred_at: 5500 },
+          },
+          {
+            title: '用户 --resume 恢复 Codex Root',
+            meta: 'Daemon · turn.started → Root 从 stale 原地自愈复活回 working！',
+            edge: 'stale 自愈复活',
+            event: { instance_id: 'codex:root', harness: 'codex', type: 'turn.started', source: 'daemon', occurred_at: 6200 },
+          },
+        ],
+      },
+      {
+        id: 'agy-swarm',
+        tab: '4. Agy Swarm 与配额盲区暴露',
+        title: 'Antigravity Swarm：Auxiliary 隔离与例外冒泡 + 非级联 Kill + 配额耗尽遭遇粗快照漏洞',
+        desc: '模拟 agy Native Swarm：Coordinator + 2 个 Worker + 2 个 Auxiliary（narrator / monitor）。重点验证 Auxiliary 隔离与例外冒泡，并现场复现一个重要规范漏洞：Worker 配额耗尽（error）后，swarm status 粗快照仍报 waiting（idle）会把它冲回 idle！',
+        watchFor: '重点观察：步骤 3 monitor (auxiliary) 周期唤醒不污染顶层 idle；步骤 4 narrator (auxiliary) 触发审批例外冒泡；步骤 7 观察默认规范下粗快照 idle 把 quota_exhausted 冲掉的现象——打开顶部「实验开关」再重置重跑即可对比修复效果！',
+        steps: [
+          {
+            title: 'Coordinator 发起 Swarm（原地挂载 group_id=swarm-ui）并派生队员与辅助节点',
+            meta: 'Coordinator + worker-1 + worker-2 (participant) + narrator/monitor (auxiliary)',
+            multiEvents: [
+              { instance_id: 'agy:coord', harness: 'agy', label: 'Swarm Coordinator', type: 'instance.started', group_id: 'swarm-ui', source: 'acp', occurred_at: 1000 },
+              { instance_id: 'agy:coord', harness: 'agy', type: 'turn.started', source: 'acp', occurred_at: 1050 },
+              { instance_id: 'agy:w1', harness: 'agy', label: 'worker-1 (API)', type: 'instance.started', parent_instance_id: 'agy:coord', group_id: 'swarm-ui', source: 'acp', occurred_at: 1200 },
+              { instance_id: 'agy:w1', harness: 'agy', type: 'turn.started', source: 'acp', occurred_at: 1210 },
+              { instance_id: 'agy:w2', harness: 'agy', label: 'worker-2 (Docs)', type: 'instance.started', parent_instance_id: 'agy:coord', group_id: 'swarm-ui', source: 'acp', occurred_at: 1250 },
+              { instance_id: 'agy:w2', harness: 'agy', type: 'turn.started', source: 'acp', occurred_at: 1260 },
+              { instance_id: 'agy:narrator', harness: 'agy', label: 'narrator [Aux]', type: 'instance.started', parent_instance_id: 'agy:coord', group_id: 'swarm-ui', participation: 'auxiliary', source: 'acp', occurred_at: 1300 },
+              { instance_id: 'agy:monitor', harness: 'agy', label: 'monitor [Aux]', type: 'instance.started', parent_instance_id: 'agy:coord', group_id: 'swarm-ui', participation: 'auxiliary', source: 'acp', occurred_at: 1320 },
+            ],
+          },
+          {
+            title: 'Coordinator 派完任务暂歇（Stop.fullyIdle=false → idle / waiting_peer）',
+            meta: 'Coordinator 休眠，worker-1/2 工作中 → 顶层保持 working',
+            event: { instance_id: 'agy:coord', harness: 'agy', type: 'idle.entered', reason: 'waiting_peer', source: 'hook', occurred_at: 1600 },
+          },
+          {
+            title: '两 Worker 均进入 waiting_peer 休眠，此时 monitor [Aux] 定时巡检唤醒',
+            meta: '验证：Auxiliary 进入 working 不得把静默 Session 拉回 working → 顶层保持 idle！',
+            edge: 'Auxiliary 隔离',
+            multiEvents: [
+              { instance_id: 'agy:w1', harness: 'agy', type: 'idle.entered', reason: 'waiting_peer', source: 'acp', occurred_at: 2100 },
+              { instance_id: 'agy:w2', harness: 'agy', type: 'idle.entered', reason: 'waiting_peer', source: 'acp', occurred_at: 2150 },
+              { instance_id: 'agy:monitor', harness: 'agy', type: 'turn.started', source: 'acp', occurred_at: 2400 },
+            ],
+          },
+          {
+            title: 'narrator [Aux] 意外触发工具权限审批',
+            meta: '验证例外规则：Auxiliary 进入 waiting_input 必须向上冒泡 → 顶层立即变 waiting_input！',
+            edge: 'Auxiliary 例外冒泡',
+            event: { instance_id: 'agy:narrator', harness: 'agy', type: 'input.requested', reason: 'permission_approval', blocker_id: 'aux-perm-1', source: 'acp', occurred_at: 2800 },
+          },
+          {
+            title: '批准 narrator 权限，随后 Swarm kill 掉 worker-2（非级联结束）',
+            meta: 'worker-2 → finished (cancelled)，narrator 回到 working，顶层回到 idle',
+            multiEvents: [
+              { instance_id: 'agy:narrator', harness: 'agy', type: 'input.resolved', blocker_id: 'aux-perm-1', source: 'acp', occurred_at: 3200 },
+              { instance_id: 'agy:w2', harness: 'agy', type: 'instance.ended', reason: 'cancelled', source: 'acp', occurred_at: 3500 },
+            ],
+          },
+          {
+            title: 'worker-1 唤醒执行时遭遇配额耗尽（error / quota_exhausted，alive）',
+            meta: 'Transcript 发现配额耗尽 → worker-1 变 error，顶层翻红 error！',
+            multiEvents: [
+              { instance_id: 'agy:w1', harness: 'agy', type: 'turn.started', source: 'acp', occurred_at: 4000 },
+              { instance_id: 'agy:w1', harness: 'agy', type: 'error.occurred', reason: 'quota_exhausted', fatal: false, source: 'file_watcher', occurred_at: 4300 },
+            ],
+          },
+          {
+            title: '【定稿验证 #1】5 秒后 swarm status 粗快照对配额耗尽的 worker-1 仍报 waiting (idle)',
+            meta: '验证修复：任何 idle 快照均不得洗白 error (alive)，顶层保持 error 直至出现真实推进/中断/退出信号！',
+            edge: '漏洞 #1 已修复',
+            event: { instance_id: 'agy:w1', harness: 'agy', type: 'state.snapshot', state: 'idle', reason: 'waiting_peer', source: 'poller', occurred_at: 9300 },
+          },
+        ],
+      },
+      {
+        id: 'pi-peer',
+        tab: '5. Pi 同进程多实例与无主对等组',
+        title: 'Pi Coding Agent：同 PID 多实例 + 隐式重试 + /fork 独立建组 + 无主对等组 Error 粘滞',
+        desc: '模拟 pi 全局观察者 Extension：验证 (pid, sessionId) 区分同进程 SDK 子代理、/fork 独立建新 Session，以及无主对等协作组（pi-teams, root_instance_id=null）在某成员崩溃后是否永久卡在 error 的边界。',
+        watchFor: '重点观察：步骤 2 同 PID 派生 SDK 子代理不冲突；步骤 4 /fork 产生独立新 Session；步骤 6-8 无主对等组中 Peer-1 崩溃后，即便 Peer-2 完成了全部工作，顶层是否永久停在 error？',
+        steps: [
+          {
+            title: 'Pi Extension 启动主实例 pi:42010:sess-A 并开始执行',
+            meta: 'Extension · 收到 agent_start → working (running)',
+            multiEvents: [
+              { instance_id: 'pi:42010:sess-A', harness: 'pi', label: 'Pi Main (pid 42010)', type: 'instance.started', source: 'extension', occurred_at: 1000 },
+              { instance_id: 'pi:42010:sess-A', harness: 'pi', type: 'turn.started', source: 'extension', occurred_at: 1050 },
+            ],
+          },
+          {
+            title: '同进程 SDK 派生子实例 pi:42010:sess-B（同 PID 不同 sessionId）',
+            meta: 'Extension · (pid, sessionId) 复合主键无冲突，自动挂入同一 Session',
+            multiEvents: [
+              { instance_id: 'pi:42010:sess-B', harness: 'pi', label: 'Pi SDK Sub (pid 42010)', type: 'instance.started', parent_instance_id: 'pi:42010:sess-A', source: 'extension', occurred_at: 1200 },
+              { instance_id: 'pi:42010:sess-B', harness: 'pi', type: 'turn.started', source: 'extension', occurred_at: 1220 },
+            ],
+          },
+          {
+            title: '主实例经历 agent_end(未 settled) → 再次 agent_start（推断重试）→ ui_prompt 弹窗',
+            meta: 'Extension · retry.started → working (retrying) → input.requested (user_question)',
+            multiEvents: [
+              { instance_id: 'pi:42010:sess-A', harness: 'pi', type: 'retry.started', source: 'extension', occurred_at: 1600 },
+              { instance_id: 'pi:42010:sess-A', harness: 'pi', type: 'input.requested', reason: 'user_question', blocker_id: 'ui-dialog-1', source: 'extension', occurred_at: 2000 },
+            ],
+          },
+          {
+            title: '弹窗答复后双方收束，随后用户执行 /fork 产生 sess-A-fork',
+            meta: '验证 ADR-0003：/fork 产生独立的新 Session（不并入原 Session）',
+            edge: '/fork 独立建组',
+            multiEvents: [
+              { instance_id: 'pi:42010:sess-A', harness: 'pi', type: 'input.resolved', blocker_id: 'ui-dialog-1', source: 'extension', occurred_at: 2600 },
+              { instance_id: 'pi:42010:sess-B', harness: 'pi', type: 'instance.ended', reason: 'exited', source: 'extension', occurred_at: 2900 },
+              { instance_id: 'pi:42010:sess-A', harness: 'pi', type: 'turn.ended', skip_classifier: true, source: 'extension', occurred_at: 3100 },
+              { instance_id: 'pi:42010:sess-A-fork', harness: 'pi', label: 'Pi Forked', type: 'instance.started', forked_from: 'pi:42010:sess-A', source: 'extension', occurred_at: 3500 },
+            ],
+          },
+          {
+            title: '另起一组无主对等团队 pi-teams（root_instance_id = null，group=team-alpha）',
+            meta: 'Peer-1 (idle/waiting_peer) + Peer-2 (working) → 顶层 working',
+            multiEvents: [
+              { instance_id: 'pi:43001:peer-1', harness: 'pi', label: 'Peer-1 (Backend)', type: 'instance.started', group_id: 'team-alpha', rootless_group: true, source: 'extension', occurred_at: 4000 },
+              { instance_id: 'pi:43001:peer-1', harness: 'pi', type: 'idle.entered', reason: 'waiting_peer', source: 'extension', occurred_at: 4050 },
+              { instance_id: 'pi:43002:peer-2', harness: 'pi', label: 'Peer-2 (Frontend)', type: 'instance.started', group_id: 'team-alpha', rootless_group: true, source: 'extension', occurred_at: 4100 },
+              { instance_id: 'pi:43002:peer-2', harness: 'pi', type: 'turn.started', source: 'extension', occurred_at: 4120 },
+            ],
+          },
+          {
+            title: 'Peer-2 完成本轮（finished / turn_completed），Peer-1 仍 waiting_peer',
+            meta: '验证：无主组全员静默时 finished > idle → 顶层报 finished',
+            event: { instance_id: 'pi:43002:peer-2', harness: 'pi', type: 'turn.ended', skip_classifier: true, source: 'extension', occurred_at: 4800 },
+          },
+          {
+            title: 'Peer-1 进程崩溃（crashes.json → instance.ended(crashed)）',
+            meta: 'Peer-1 进入 ended (error) → 无主组顶层变为 error',
+            event: { instance_id: 'pi:43001:peer-1', harness: 'pi', type: 'instance.ended', reason: 'crashed', source: 'poller', occurred_at: 5200 },
+          },
+          {
+            title: '【定稿验证 #3】Peer-2 接手并在崩溃后完成新一轮工作（finished）',
+            meta: '验证定稿规则（选项 2）：存活队友在崩溃后完成新回合即消化历史崩溃，顶层转绿 finished（历史仍可查）！',
+            edge: '无主组活队友善后',
+            multiEvents: [
+              { instance_id: 'pi:43002:peer-2', harness: 'pi', type: 'turn.started', source: 'extension', occurred_at: 5600 },
+              { instance_id: 'pi:43002:peer-2', harness: 'pi', type: 'turn.ended', skip_classifier: true, source: 'extension', occurred_at: 6400 },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'stress-edges',
+        tab: '6. 归约与拓扑防御压测',
+        title: '边界压测：宽容跃迁 + 50ms 并发源权威裁决 + 幂等去重 + 置信度与防环校验',
+        desc: '集中测试 ADR-0002 与 ADR-0003 的容错防御：未见前序事件直接跳态、50ms 窗口内 Daemon 与 Hook 冲突裁决、同流旧 seq 与重复 event_id 拦截、heuristic 试图覆盖 explicit 父边以及拓扑成环拒绝。',
+        watchFor: '重点观察每个防御步骤右侧的诊断徽章（skipped_intermediate、ignored_stale_event、duplicate_event、lower_confidence_link_ignored、cycle_rejected）。',
+        steps: [
+          {
+            title: '冷启动丢失前序：未见 started/turn.started 直接收到 input.requested',
+            meta: '验证 ADR-0002：宽容跃迁至 waiting_input 并打 skipped_intermediate 诊断',
+            edge: '宽容跃迁',
+            event: { instance_id: 'edge:A', harness: 'codex', label: 'Node A', type: 'input.requested', reason: 'user_question', blocker_id: 'q1', source: 'daemon', occurred_at: 1000, event_id: 'ev-fixed-1', stream_id: 's1', seq: 5 },
+          },
+          {
+            title: '重复投递相同 event_id=ev-fixed-1',
+            meta: '验证幂等去重：直接忽略',
+            edge: 'event_id 幂等',
+            event: { instance_id: 'edge:A', harness: 'codex', type: 'input.requested', reason: 'user_question', blocker_id: 'q1', source: 'daemon', occurred_at: 1005, event_id: 'ev-fixed-1', stream_id: 's1', seq: 5 },
+          },
+          {
+            title: '同长连接流 s1 收到旧 seq=4',
+            meta: '验证同源单调 seq：丢弃乱序旧帧',
+            edge: '同源 seq 保护',
+            event: { instance_id: 'edge:A', harness: 'codex', type: 'turn.activity', source: 'daemon', occurred_at: 1010, stream_id: 's1', seq: 4 },
+          },
+          {
+            title: '50ms 并发窗口内：低权威 Hook(t=980ms) 试图覆盖高权威 Daemon(t=1000ms)',
+            meta: '差值 20ms ≤ 50ms，Hook(权威2) < Daemon(权威3) → 丢弃！',
+            edge: '50ms 权威裁决',
+            event: { instance_id: 'edge:A', harness: 'codex', type: 'turn.ended', source: 'hook', occurred_at: 980 },
+          },
+          {
+            title: '创建子节点 Node B (explicit 父节点 = Node A)',
+            meta: '建立合法派生边 B -> A',
+            event: { instance_id: 'edge:B', harness: 'codex', label: 'Node B', type: 'instance.started', parent_instance_id: 'edge:A', link_confidence: 'explicit', source: 'daemon', occurred_at: 1200 },
+          },
+          {
+            title: '创建独立 Node C，并用 heuristic 边试图篡改 Node B 的父节点为 C',
+            meta: '验证 explicit > heuristic：拒绝降级覆盖',
+            edge: '置信度覆写保护',
+            multiEvents: [
+              { instance_id: 'edge:C', harness: 'codex', label: 'Node C', type: 'instance.started', source: 'daemon', occurred_at: 1300 },
+              { instance_id: 'edge:B', harness: 'codex', type: 'topology.linked', parent_instance_id: 'edge:C', link_confidence: 'heuristic', source: 'file_watcher', occurred_at: 1350 },
+            ],
+          },
+          {
+            title: '试图挂载成环边：Node A 的父节点设为 Node B（形成 A -> B -> A）',
+            meta: '验证无环校验：拒绝成环并记录 cycle_rejected 诊断',
+            edge: '防环校验',
+            event: { instance_id: 'edge:A', harness: 'codex', type: 'topology.linked', parent_instance_id: 'edge:B', link_confidence: 'explicit', source: 'file_watcher', occurred_at: 1500 },
+          },
+        ],
+      },
+      {
+        id: 'blockers-and-recovery',
+        tab: '7. 并发阻塞、匿名抖动与复活',
+        title: '高发边界：双阻塞并发 + Claude 匿名权限抖动 + 判定器超时降级 + Error/Exited 复活',
+        desc: '集中验证未覆盖的单实例与阻塞细节：首次目录信任弹窗（auth_or_trust）、同实例双具名阻塞逐一解除、Claude 无 tool_use_id 匿名权限遭遇并行工具时发生闪烁抖动、Turn-End Classifier 超时安全降级、waiting_input 下 Esc 清空阻塞，以及交互态 error 与 /exit 后的 --resume 复活。',
+        watchFor: '重点观察：步骤 3 解除第 1 个阻塞后必须仍保持 waiting_input；步骤 5-6 暴露【边界 #7】：Claude 匿名权限阻塞会被并行工具的 turn.activity 误清导致闪烁！步骤 7 验证判定器超时绝不报错；步骤 9-10 验证 error 与 exited 复活。',
+        steps: [
+          {
+            title: '新目录首次启动触发信任确认弹窗（auth_or_trust，匿名阻塞）',
+            meta: 'pi/claude · instance.started → input.requested(auth_or_trust, 无 blocker_id)',
+            edge: 'auth_or_trust',
+            multiEvents: [
+              { instance_id: 'claude:trust-1', harness: 'claude', label: 'Claude Workspace', type: 'instance.started', source: 'hook', occurred_at: 1000 },
+              { instance_id: 'claude:trust-1', harness: 'claude', type: 'input.requested', reason: 'auth_or_trust', source: 'poller', occurred_at: 1100 },
+            ],
+          },
+          {
+            title: '用户确认信任后开干，同时弹出 2 个具名阻塞（perm-cmd + ask-user）',
+            meta: '验证：先 turn.started 自动解除匿名信任弹窗，随后并发挂起 2 个具名阻塞',
+            edge: '双阻塞并发',
+            multiEvents: [
+              { instance_id: 'claude:trust-1', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 1500 },
+              { instance_id: 'claude:trust-1', harness: 'claude', type: 'input.requested', reason: 'permission_approval', blocker_id: 'perm-cmd', source: 'hook', occurred_at: 1800 },
+              { instance_id: 'claude:trust-1', harness: 'claude', type: 'input.requested', reason: 'user_question', blocker_id: 'ask-user', source: 'hook', occurred_at: 1850 },
+            ],
+          },
+          {
+            title: '仅批准 perm-cmd（还剩 ask-user 未答复）',
+            meta: '验证：Pending Blockers 未清空 → 仍保持 waiting_input (user_question)！',
+            event: { instance_id: 'claude:trust-1', harness: 'claude', type: 'input.resolved', blocker_id: 'perm-cmd', source: 'hook', occurred_at: 2300 },
+          },
+          {
+            title: '答复 ask-user → 全部阻塞清空，恢复 working (running)',
+            meta: 'input.resolved(ask-user) → working (running)',
+            event: { instance_id: 'claude:trust-1', harness: 'claude', type: 'input.resolved', blocker_id: 'ask-user', source: 'hook', occurred_at: 2800 },
+          },
+          {
+            title: '【边界暴露 #7】Claude PermissionRequest（无 tool_use_id → 匿名阻塞）后，另一并行 Read 工具完成',
+            meta: '观察：匿名阻塞被并行工具的 turn.activity 误清，状态瞬间闪回 working，尽管 Bash 审批窗还挂在屏幕上！',
+            edge: '发现规范边界 #7',
+            multiEvents: [
+              { instance_id: 'claude:trust-1', harness: 'claude', type: 'input.requested', reason: 'permission_approval', source: 'hook', occurred_at: 3200 },
+              { instance_id: 'claude:trust-1', harness: 'claude', type: 'turn.activity', source: 'hook', occurred_at: 3350 },
+            ],
+          },
+          {
+            title: '6 秒后 Notification(permission_prompt) 补发，又把状态拉回 waiting_input（抖动！）',
+            meta: '真实复现 waiting_input → working → waiting_input 抖动，随后用户按 Esc 中断清空阻塞',
+            multiEvents: [
+              { instance_id: 'claude:trust-1', harness: 'claude', type: 'input.requested', reason: 'permission_approval', source: 'hook', occurred_at: 9200 },
+              { instance_id: 'claude:trust-1', harness: 'claude', type: 'turn.interrupted', source: 'hook', occurred_at: 9600 },
+            ],
+          },
+          {
+            title: '新一轮结束后 Turn-End Classifier 超时（timeout）',
+            meta: '验证 ADR-0001：超时安全降级回纯硬信号 finished (turn_completed)，绝不报错或卡死 classifying',
+            edge: '判定器超时降级',
+            multiEvents: [
+              { instance_id: 'claude:trust-1', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 10000 },
+              { instance_id: 'claude:trust-1', harness: 'claude', type: 'turn.ended', source: 'hook', occurred_at: 10600 },
+              { instance_id: 'claude:trust-1', harness: 'claude', type: 'classifier.result', outcome: 'timeout', turn_generation: 2, source: 'system', occurred_at: 11600 },
+            ],
+          },
+          {
+            title: '交互态遭遇 StopFailure（error / api_error，alive）',
+            meta: '验证交互态 error 可恢复：实例仍 alive，先亮红灯提醒',
+            event: { instance_id: 'claude:trust-1', harness: 'claude', type: 'error.occurred', reason: 'api_error', fatal: false, source: 'hook', occurred_at: 12000 },
+          },
+          {
+            title: '用户重试发新指令 → 从 error 恢复 working，随后 /exit 正常退出（ended）',
+            meta: 'turn.started 治愈 error → instance.ended(exited) 进入 ended',
+            multiEvents: [
+              { instance_id: 'claude:trust-1', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 12600 },
+              { instance_id: 'claude:trust-1', harness: 'claude', type: 'instance.ended', reason: 'exited', source: 'hook', occurred_at: 13200 },
+            ],
+          },
+          {
+            title: '稍后用户执行 claude --resume 恢复历史会话',
+            meta: '验证 ADR-0001/0002：finished (exited) 允许重返 working (running) 且 lifecycle 切回 alive',
+            edge: '--resume 复活',
+            event: { instance_id: 'claude:trust-1', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 15000 },
+          },
+        ],
+      },
+      {
+        id: 'midstream-and-lingering',
+        tab: '8. 中途冷启动与残留文件诈尸',
+        title: '冷启动与快照盲区：子先父后乱序扫描裂脑 + waiting_subagent 失联 + 残留文件快照诈尸',
+        desc: '模拟 Monitor 半路启动（Mid-stream Attach）和进程退出瞬间的竞态：重点暴露两个极易在真实落地时踩坑的规范漏洞（#5 乱序冷启动永久拆散父子 Session；#6 已退出实例被残留磁盘文件快照诈尸复活）。',
+        watchFor: '重点观察：步骤 1-2 关闭顶部「修复对照 #5」时，子先父后到达会导致永久分裂成 2 个 Session（打开开关重置重跑即可看到自动合并）！步骤 5 关闭顶部「修复对照 #6」时，已 /exit 的 Root 会被残留文件快照复活回 idle！',
+        steps: [
+          {
+            title: '【定稿验证 #5】监控器半路启动，先扫到子代理 sub-1 快照（带 parent=root，进 500ms 缓冲）',
+            meta: 'state.snapshot(waiting_input) · 此时 root 还没扫到，sub-1 暂留 500ms 合并缓冲等待父实例',
+            edge: '悬空父边缓冲',
+            event: { instance_id: 'attach:sub-1', harness: 'codex', label: 'Sub-1 (Waiting Approval)', type: 'state.snapshot', state: 'waiting_input', reason: 'permission_approval', blocker_id: 'cold-perm-1', parent_instance_id: 'attach:root', source: 'daemon', occurred_at: 1000 },
+          },
+          {
+            title: '10ms 后扫到父实例 root 的冷启动快照（working / waiting_subagent）',
+            meta: '验证修复 #5：父实例一出现即自动把缓冲中的 sub-1 静默并入同一 Session，顶层立即冒泡 waiting_input！',
+            edge: '漏洞 #5 已修复',
+            event: { instance_id: 'attach:root', harness: 'codex', label: 'Codex Root', type: 'state.snapshot', state: 'working', reason: 'waiting_subagent', source: 'daemon', occurred_at: 1010 },
+          },
+          {
+            title: '再挂载 Sub-2 也进入 waiting_input，验证双子节点并发阻塞冒泡',
+            meta: '先解除 sub-1，因 sub-2 仍在等，顶层保持 waiting_input；再解除 sub-2 才回 working',
+            edge: '多节点并发阻塞',
+            multiEvents: [
+              { instance_id: 'attach:sub-2', harness: 'codex', label: 'Sub-2 (Ask User)', type: 'state.snapshot', state: 'waiting_input', reason: 'user_question', blocker_id: 'cold-ask-2', parent_instance_id: 'attach:root', source: 'daemon', occurred_at: 1200 },
+              { instance_id: 'attach:sub-1', harness: 'codex', type: 'input.resolved', blocker_id: 'cold-perm-1', source: 'daemon', occurred_at: 1500 },
+            ],
+          },
+          {
+            title: '解除 Sub-2 阻塞后，Sub-2 长连接意外断开（stale / adapter_disconnected），Root 仍在 waiting_subagent',
+            meta: '观察：Root 处于 working (waiting_subagent)，Sub-2 断连变 stale → 顶层保持 working + 降级摘要',
+            edge: 'waiting_subagent + 断连',
+            multiEvents: [
+              { instance_id: 'attach:sub-2', harness: 'codex', type: 'input.resolved', blocker_id: 'cold-ask-2', source: 'daemon', occurred_at: 1800 },
+              { instance_id: 'attach:sub-2', harness: 'codex', type: 'stale.detected', reason: 'adapter_disconnected', source: 'system', occurred_at: 2200 },
+            ],
+          },
+          {
+            title: '【定稿验证 #6】全部正常退出后，100ms 滞后的文件轮询读到残留 sessions/<pid>.json 报 idle',
+            meta: '验证修复 #6：已终止态拒绝低权威残留文件 idle 快照诈尸，保持 finished (exited) 且无降级标！',
+            edge: '漏洞 #6 已修复',
+            multiEvents: [
+              { instance_id: 'attach:sub-1', harness: 'codex', type: 'instance.ended', reason: 'exited', source: 'daemon', occurred_at: 2600 },
+              { instance_id: 'attach:sub-2', harness: 'codex', type: 'instance.ended', reason: 'exited', source: 'daemon', occurred_at: 2650 },
+              { instance_id: 'attach:root', harness: 'codex', type: 'instance.ended', reason: 'exited', source: 'daemon', occurred_at: 2700 },
+              { instance_id: 'attach:root', harness: 'codex', type: 'state.snapshot', state: 'idle', reason: 'unknown', source: 'poller', occurred_at: 2800 },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'upgrade-team-and-rootless-exit',
+        tab: '9. 原地升级团队与无主全员退出',
+        title: '协作边界：单会话原地升级 Team（不换 Session ID）+ 心跳超时 + 无主组部分/全员退出',
+        desc: '验证 Claude Split-pane Team 中途从普通单会话原地挂载 group_id（Session ID 保持稳定），以及无主对等组在部分成员退出 vs 全员退出时的收束表现。',
+        watchFor: '重点观察：步骤 2 原地挂载 group_id 后 Session ID 不变；步骤 4 teammate-1 心跳超时时因队友还在干活顶层保 working，停下后浮现 stale；步骤 6-7 无主组仅 1 人退出时保持 idle，全员退出才归于 finished。',
+        steps: [
+          {
+            title: 'Claude Lead 作为普通单会话启动并完成第 1 轮',
+            meta: 'Session ID = sess:claude:lead，尚未组队',
+            multiEvents: [
+              { instance_id: 'claude:lead', harness: 'claude', label: 'Claude Lead', type: 'instance.started', source: 'hook', occurred_at: 1000 },
+              { instance_id: 'claude:lead', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 1100 },
+              { instance_id: 'claude:lead', harness: 'claude', type: 'turn.ended', skip_classifier: true, source: 'hook', occurred_at: 1600 },
+            ],
+          },
+          {
+            title: '第 2 轮中途原地升级为 Agent Team（挂载 group_id=team-sec）',
+            meta: '验证 ADR-0003：原地挂载 group_id，Session ID 维持 sess:claude:lead 不变！',
+            edge: '原地升级不换 ID',
+            multiEvents: [
+              { instance_id: 'claude:lead', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 2000 },
+              { instance_id: 'claude:lead', harness: 'claude', type: 'topology.linked', group_id: 'team-sec', source: 'file_watcher', occurred_at: 2100 },
+              { instance_id: 'claude:lead', harness: 'claude', type: 'idle.entered', reason: 'waiting_peer', source: 'hook', occurred_at: 2300 },
+            ],
+          },
+          {
+            title: '两名独立进程 Split-pane 队友通过 group_id=team-sec 自动加入',
+            meta: '无 OS parent_instance_id，仅凭 group_id 归入同一 Session 并拉起 working',
+            multiEvents: [
+              { instance_id: 'claude:mate-1', harness: 'claude', label: 'Teammate-1 (Audit)', type: 'instance.started', group_id: 'team-sec', source: 'hook', occurred_at: 2400 },
+              { instance_id: 'claude:mate-1', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 2420 },
+              { instance_id: 'claude:mate-2', harness: 'claude', label: 'Teammate-2 (Fix)', type: 'instance.started', group_id: 'team-sec', source: 'hook', occurred_at: 2450 },
+              { instance_id: 'claude:mate-2', harness: 'claude', type: 'turn.started', source: 'hook', occurred_at: 2480 },
+            ],
+          },
+          {
+            title: 'Teammate-1 心跳超时（stale / heartbeat_timeout），Teammate-2 仍在工作',
+            meta: '验证：队友还在推进 → 顶层保 working + has_degraded_nodes',
+            edge: 'heartbeat_timeout',
+            event: { instance_id: 'claude:mate-1', harness: 'claude', type: 'stale.detected', reason: 'heartbeat_timeout', source: 'system', occurred_at: 5000 },
+          },
+          {
+            title: 'Teammate-2 完成并进入 waiting_peer，全员停止推进',
+            meta: '验证：Teammate-1 仍为 alive stale → 顶层自然浮现 stale 告警！',
+            event: { instance_id: 'claude:mate-2', harness: 'claude', type: 'idle.entered', reason: 'waiting_peer', source: 'hook', occurred_at: 5600 },
+          },
+          {
+            title: '另建无主对等组（root=null）：Peer-A 先正常退出（exited），Peer-B 仍待命（idle）',
+            meta: '验证 ADR-0003：已退出非活跃节点不得误拉起 finished → 顶层保持 idle！',
+            edge: '部分退出不误报 finished',
+            multiEvents: [
+              { instance_id: 'pi:peer-A', harness: 'pi', label: 'Peer-A', type: 'instance.started', group_id: 'team-beta', rootless_group: true, source: 'extension', occurred_at: 6000 },
+              { instance_id: 'pi:peer-B', harness: 'pi', label: 'Peer-B', type: 'instance.started', group_id: 'team-beta', rootless_group: true, source: 'extension', occurred_at: 6050 },
+              { instance_id: 'pi:peer-B', harness: 'pi', type: 'idle.entered', reason: 'waiting_peer', source: 'extension', occurred_at: 6100 },
+              { instance_id: 'pi:peer-A', harness: 'pi', type: 'instance.ended', reason: 'exited', source: 'extension', occurred_at: 6300 },
+            ],
+          },
+          {
+            title: 'Peer-B 也正常退出（exited）→ 无主组全员结束',
+            meta: '验证：全部成员均 ended (finished) → 顶层干净收束为 finished！',
+            edge: '无主组全员收束',
+            event: { instance_id: 'pi:peer-B', harness: 'pi', type: 'instance.ended', reason: 'exited', source: 'extension', occurred_at: 6800 },
+          },
+        ],
+      },
+    ];
+
+    const engine = MonitorCore.createEngine({
+      classifierEnabled: true,
+      mergeBufferMs: 500,
+    });
+
+    let activeScenarioId = SCENARIOS[0].id;
+    let completedSteps = new Set();
+
+    function getActiveScenario() {
+      return SCENARIOS.find((s) => s.id === activeScenarioId) || SCENARIOS[0];
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function renderBadge(primaryState, reason) {
+      const r = reason ? `<span class="reason">(${escapeHtml(reason)})</span>` : '';
+      return `<span class="state-badge st-${escapeHtml(primaryState)}">${escapeHtml(primaryState)} ${r}</span>`;
+    }
+
+    function renderScenarioTabs() {
+      const container = document.getElementById('scenario-tabs');
+      container.innerHTML = SCENARIOS.map((sc) => `
+        <button class="scenario-tab ${sc.id === activeScenarioId ? 'active' : ''}" data-sc="${sc.id}">
+          ${escapeHtml(sc.tab)}
+        </button>
+      `).join('');
+      container.querySelectorAll('.scenario-tab').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          activeScenarioId = btn.dataset.sc;
+          resetScenario();
+        });
+      });
+    }
+
+    function renderScenarioBody() {
+      const sc = getActiveScenario();
+      document.getElementById('scenario-intro').innerHTML = `
+        <h3>${escapeHtml(sc.title)}</h3>
+        <p>${escapeHtml(sc.desc)}</p>
+        <div class="watch-callout"><strong>观察重点：</strong>${escapeHtml(sc.watchFor)}</div>
+      `;
+
+      let nextIdx = -1;
+      for (let i = 0; i < sc.steps.length; i++) {
+        if (!completedSteps.has(i)) { nextIdx = i; break; }
+      }
+
+      document.getElementById('btn-next-step').disabled = nextIdx === -1;
+
+      const listEl = document.getElementById('step-list');
+      listEl.innerHTML = sc.steps.map((step, idx) => {
+        const isDone = completedSteps.has(idx);
+        const isNext = idx === nextIdx;
+        return `
+          <button class="step-btn ${isDone ? 'done' : ''} ${isNext ? 'next' : ''}" data-step="${idx}">
+            <span class="step-num">${isDone ? '✓' : idx + 1}</span>
+            <span class="step-content">
+              <div class="step-title">${escapeHtml(step.title)}</div>
+              <div class="step-meta">${escapeHtml(step.meta)}</div>
+              ${step.edge ? `<span class="step-edge-tag">${escapeHtml(step.edge)}</span>` : ''}
+            </span>
+          </button>
+        `;
+      }).join('');
+
+      listEl.querySelectorAll('.step-btn').forEach((btn) => {
+        btn.addEventListener('click', () => runStep(Number(btn.dataset.step)));
+      });
+    }
+
+    function runStep(idx) {
+      const sc = getActiveScenario();
+      const step = sc.steps[idx];
+      if (!step) return;
+      if (step.multiEvents) {
+        step.multiEvents.forEach((ev) => engine.dispatch({ ...ev, note: step.title }));
+      } else if (step.event) {
+        engine.dispatch({ ...step.event, note: step.title });
+      }
+      completedSteps.add(idx);
+      renderAll();
+    }
+
+    function resetScenario() {
+      engine.reset();
+      completedSteps = new Set();
+      renderAll();
+    }
+
+    function renderFreePlaySelect() {
+      const sel = document.getElementById('fp-instance-select');
+      const prev = sel.value;
+      const ids = Object.keys(engine.state.instances);
+      sel.innerHTML = `<option value="">-- 使用右侧新实例 ID --</option>` + ids.map((id) => {
+        const inst = engine.state.instances[id];
+        return `<option value="${escapeHtml(id)}">${escapeHtml(inst.label)} (${escapeHtml(id)})</option>`;
+      }).join('');
+      if (ids.includes(prev)) sel.value = prev;
+    }
+
+    function buildOrderedTree(sess) {
+      const members = sess.member_ids.map((id) => engine.state.instances[id]).filter(Boolean);
+      const idSet = new Set(members.map((m) => m.instance_id));
+      const childrenMap = {};
+      const roots = [];
+      for (const m of members) {
+        if (m.parent_instance_id && idSet.has(m.parent_instance_id)) {
+          (childrenMap[m.parent_instance_id] ||= []).push(m);
+        } else {
+          roots.push(m);
+        }
+      }
+      const flat = [];
+      function dfs(node, depth) {
+        flat.push({ node, depth });
+        for (const ch of (childrenMap[node.instance_id] || [])) {
+          dfs(ch, depth + 1);
+        }
+      }
+      for (const r of roots) dfs(r, 0);
+      return flat;
+    }
+
+    function renderSessions() {
+      const listEl = document.getElementById('session-list');
+      const sids = engine.state.sessionOrder;
+      if (sids.length === 0) {
+        listEl.innerHTML = `<div class="empty-state">当前没有任何活跃 Session。点击左侧「执行下一步」或任意步骤按钮驱动状态机。</div>`;
+        return;
+      }
+
+      const lastId = engine.state.lastChange?.updatedInstanceId;
+
+      listEl.innerHTML = sids.map((sid) => {
+        const sess = engine.state.sessions[sid];
+        if (!sess) return '';
+        const agg = sess.aggregated;
+        const tree = buildOrderedTree(sess);
+        const countsStr = Object.entries(agg.counts_by_state)
+          .filter(([, c]) => c > 0)
+          .map(([k, c]) => `${k}:${c}`)
+          .join(' · ');
+
+        const instHtml = tree.map(({ node, depth }) => {
+          const blockers = Object.values(node.pending_blockers);
+          const isRoot = sess.root_instance_id === node.instance_id;
+          const recentDiags = node.diagnostics.slice(-3);
+          return `
+            <div class="instance-card ${node.instance_id === lastId ? 'just-updated' : ''} ${node.participation === 'auxiliary' ? 'auxiliary' : ''} ${node.lifecycle === 'ended' ? 'ended' : ''}" style="margin-left:${depth * 20}px;">
+              <div class="inst-top">
+                <div class="inst-name">
+                  ${depth > 0 ? '<span style="color:#94a3b8;">↳</span>' : ''}
+                  <span>${escapeHtml(node.label)}</span>
+                  <span class="inst-id">${escapeHtml(node.instance_id)}</span>
+                  ${isRoot ? '<span class="chip chip-info">Root</span>' : ''}
+                  ${node.participation === 'auxiliary' ? '<span class="chip">Auxiliary</span>' : ''}
+                  ${node.lifecycle === 'ended' ? '<span class="chip chip-ended">ended</span>' : '<span class="chip">alive</span>'}
+                  ${node.parent_lost ? '<span class="chip chip-warn">parent_lost (孤儿)</span>' : ''}
+                  ${node.forked_from ? `<span class="chip">forked_from: ${escapeHtml(node.forked_from)}</span>` : ''}
+                </div>
+                <div>${renderBadge(node.state, node.reason)}</div>
+              </div>
+              <div class="inst-meta">
+                <span>Harness: <strong>${escapeHtml(node.harness)}</strong></span>
+                <span>· gen=${node.turn_generation}</span>
+                <span>· 水位=${node.high_watermark.occurred_at === -Infinity ? '-' : node.high_watermark.occurred_at + 'ms'}</span>
+                ${node.parent_instance_id ? `<span>· parent=${escapeHtml(node.parent_instance_id)} (${escapeHtml(node.parent_confidence)})</span>` : ''}
+                ${node.classifier_pending ? `<span class="chip chip-info">等待 Classifier (gen=${node.classifier_pending.generation})</span>` : ''}
+                ${blockers.map((b) => `<span class="chip chip-warn">Blocker: ${escapeHtml(b.anonymous ? '匿名' : b.id)} (${escapeHtml(b.reason)})</span>`).join('')}
+              </div>
+              ${recentDiags.length > 0 ? `
+                <div class="inst-diags">
+                  ${recentDiags.map((d) => `<span class="chip chip-warn" title="${escapeHtml(d.detail)}">诊断: ${escapeHtml(d.code)}</span>`).join('')}
+                </div>
+              ` : ''}
+            </div>
+          `;
+        }).join('');
+
+        return `
+          <div class="session-card ${sess.temporary ? 'temp-session' : ''}">
+            <div class="session-header">
+              <div>
+                <div class="session-title">
+                  <span>Session</span>
+                  <span class="mono">${escapeHtml(sess.session_id)}</span>
+                  <span class="chip">${escapeHtml(sess.harness)}</span>
+                  ${sess.group_id ? `<span class="chip chip-info">Group: ${escapeHtml(sess.group_id)}</span>` : ''}
+                  ${sess.root_instance_id === null ? '<span class="chip chip-warn">无主对等组 (root=null)</span>' : ''}
+                  ${sess.buffered ? `<span class="chip chip-warn">500ms 合并缓冲中（暂不外发独立卡，截止 ${sess.buffered_until}ms）</span>` : (sess.temporary ? '<span class="chip chip-warn">临时 Session（超 500ms 放行，等待父边合并）</span>' : '')}
+                </div>
+                <div class="session-explanation">${escapeHtml(agg.explanation)}</div>
+              </div>
+              <div>${renderBadge(agg.state, 'Aggregated')}</div>
+            </div>
+            <div class="session-summary-bar">
+              <span class="chip">分布：${escapeHtml(countsStr)}</span>
+              <span class="chip">root_state: ${escapeHtml(agg.root_state ?? 'null')}</span>
+              ${agg.has_degraded_nodes ? '<span class="chip chip-danger">has_degraded_nodes = true</span>' : '<span class="chip">健康无降级</span>'}
+              ${agg.attention_instances.length > 0 ? `<span class="chip chip-warn">attention: ${escapeHtml(agg.attention_instances.map((a) => a.label).join(', '))}</span>` : ''}
+            </div>
+            <div class="instance-tree">${instHtml}</div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderChangeBanner() {
+      const banner = document.getElementById('change-banner');
+      const lc = engine.state.lastChange;
+      if (!lc) {
+        banner.innerHTML = `
+          <div class="change-banner-label">最近一次状态变化</div>
+          <div class="change-banner-text">尚未输入任何事件。请从左侧点击任意场景步骤或自由按钮开始推演。</div>
+        `;
+        return;
+      }
+      banner.style.borderLeftColor = lc.dropped ? '#d97706' : '#2563eb';
+      banner.innerHTML = `
+        <div class="change-banner-label">${lc.dropped ? '事件已被防御机制丢弃' : '最近一次归约结果'} · #${lc.id} (${escapeHtml(lc.type)} / ${escapeHtml(lc.source)})</div>
+        <div class="change-banner-text"><strong>${escapeHtml(lc.summary)}</strong></div>
+        ${lc.detail ? `<div class="change-banner-detail">步骤说明：${escapeHtml(lc.detail)}</div>` : ''}
+      `;
+    }
+
+    function renderLogs() {
+      const logEl = document.getElementById('log-list');
+      document.getElementById('event-count').textContent = `${engine.state.logs.length} events`;
+      document.getElementById('clock-display').textContent = `t = ${engine.state.clockMs} ms`;
+      if (engine.state.logs.length === 0) {
+        logEl.innerHTML = `<div class="empty-state">暂无事件日志</div>`;
+        return;
+      }
+      logEl.innerHTML = engine.state.logs.map((l) => `
+        <div class="log-item ${l.dropped ? 'dropped' : ''}">
+          <div class="log-head">
+            <span>#${l.id} [${escapeHtml(l.label)}] ${escapeHtml(l.type)} (${escapeHtml(l.source)})</span>
+            <span class="log-time">t=${l.at}ms</span>
+          </div>
+          <div class="log-body">${escapeHtml(l.summary)}</div>
+        </div>
+      `).join('');
+    }
+
+    function renderAll() {
+      renderScenarioTabs();
+      renderScenarioBody();
+      renderFreePlaySelect();
+      renderChangeBanner();
+      renderSessions();
+      renderLogs();
+    }
+
+    // Mode tabs
+    document.querySelectorAll('.mode-tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.mode-tab').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        const mode = btn.dataset.mode;
+        document.getElementById('view-guided').style.display = mode === 'guided' ? '' : 'none';
+        document.getElementById('view-freeplay').style.display = mode === 'freeplay' ? '' : 'none';
+      });
+    });
+
+    // Global toggles & controls
+    document.getElementById('toggle-classifier').addEventListener('change', (e) => {
+      engine.setConfig({ classifierEnabled: e.target.checked });
+      renderAll();
+    });
+    document.getElementById('toggle-merge-buffer').addEventListener('change', (e) => {
+      engine.setConfig({ mergeBufferMs: e.target.checked ? 500 : 0 });
+      renderAll();
+    });
+    document.getElementById('btn-reset-all').addEventListener('click', resetScenario);
+    document.getElementById('btn-reset-scenario').addEventListener('click', resetScenario);
+    document.getElementById('btn-next-step').addEventListener('click', () => {
+      const sc = getActiveScenario();
+      for (let i = 0; i < sc.steps.length; i++) {
+        if (!completedSteps.has(i)) { runStep(i); return; }
+      }
+    });
+    document.getElementById('btn-run-all').addEventListener('click', () => {
+      const sc = getActiveScenario();
+      for (let i = 0; i < sc.steps.length; i++) {
+        if (!completedSteps.has(i)) runStep(i);
+      }
+    });
+
+    // Free-play buttons
+    document.querySelectorAll('[data-fp]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const selected = document.getElementById('fp-instance-select').value;
+        const newId = document.getElementById('fp-new-id').value.trim() || 'claude:sandbox-1';
+        const instanceId = selected || newId;
+        const harness = document.getElementById('fp-harness').value;
+        const source = document.getElementById('fp-source').value;
+        const offset = Number(document.getElementById('fp-time-offset').value || 100);
+        const parentId = document.getElementById('fp-parent-id').value.trim() || undefined;
+        const groupId = document.getElementById('fp-group-id').value.trim() || undefined;
+        const participation = document.getElementById('fp-participation').value;
+        const blockerId = document.getElementById('fp-blocker-id').value.trim() || undefined;
+        const occurredAt = Math.max(0, engine.state.clockMs + offset);
+        const base = { instance_id: instanceId, harness, source, occurred_at: occurredAt, parent_instance_id: parentId, group_id: groupId, participation };
+
+        const action = btn.dataset.fp;
+        const map = {
+          'instance.started': { ...base, type: 'instance.started' },
+          'turn.started': { ...base, type: 'turn.started' },
+          'turn.activity': { ...base, type: 'turn.activity' },
+          'turn.ended': { ...base, type: 'turn.ended' },
+          'turn.interrupted': { ...base, type: 'turn.interrupted' },
+          'idle.waiting_bg': { ...base, type: 'idle.entered', reason: 'waiting_background' },
+          'idle.waiting_peer': { ...base, type: 'idle.entered', reason: 'waiting_peer' },
+          'instance.exited': { ...base, type: 'instance.ended', reason: 'exited' },
+          'instance.cancelled': { ...base, type: 'instance.ended', reason: 'cancelled' },
+          'retry.started': { ...base, type: 'retry.started' },
+          'compact.started': { ...base, type: 'compact.started' },
+          'subagent_wait.started': { ...base, type: 'subagent_wait.started' },
+          'input.perm': { ...base, type: 'input.requested', reason: 'permission_approval', blocker_id: blockerId },
+          'input.question': { ...base, type: 'input.requested', reason: 'user_question', blocker_id: blockerId },
+          'input.auth': { ...base, type: 'input.requested', reason: 'auth_or_trust', blocker_id: blockerId },
+          'input.resolved': { ...base, type: 'input.resolved', blocker_id: blockerId },
+          'classifier.finished': { ...base, type: 'classifier.result', outcome: 'finished', source: 'system' },
+          'classifier.awaiting': { ...base, type: 'classifier.result', outcome: 'awaiting_reply', source: 'system' },
+          'classifier.timeout': { ...base, type: 'classifier.result', outcome: 'timeout', source: 'system' },
+          'error.alive': { ...base, type: 'error.occurred', reason: 'quota_exhausted', fatal: false },
+          'error.fatal': { ...base, type: 'error.occurred', reason: 'runtime_error', fatal: true },
+          'stale.timeout': { ...base, type: 'stale.detected', reason: 'heartbeat_timeout' },
+          'stale.process_lost': { ...base, type: 'stale.detected', reason: 'process_lost' },
+          'snap.working': { ...base, type: 'state.snapshot', state: 'working', reason: 'unknown' },
+          'snap.idle': { ...base, type: 'state.snapshot', state: 'idle', reason: 'unknown' },
+          'topology.explicit': { ...base, type: 'topology.linked', link_confidence: 'explicit' },
+          'topology.heuristic': { ...base, type: 'topology.linked', link_confidence: 'heuristic' },
+        };
+        if (map[action]) {
+          engine.dispatch(map[action]);
+          renderAll();
+        }
+      });
+    });
+
+    renderAll();
+  </script>
+</body>
+</html>
