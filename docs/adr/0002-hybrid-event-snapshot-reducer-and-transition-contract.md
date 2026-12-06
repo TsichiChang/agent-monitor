@@ -13,7 +13,11 @@
 
 ## Consequences
 
-- **职责清晰收口**：**Adapter** 保持极简，仅将原生信号翻译为最小生命周期 **Semantic Event** 原语、**State Snapshot** 与心跳；**Monitor Core** 统一实现规范状态机、**Turn-End Classifier** 调度（配合单调 `turn_generation` 丢弃被新事件抢占的过期分类结果）与 **Pending Blocker** 集合管理。
+- **职责清晰收口**：**Adapter** 保持极简，仅将原生信号翻译为最小生命周期 **Semantic Event** 原语、**State Snapshot** 与心跳；**Monitor Core** 统一实现规范状态机、**Turn-End Classifier** 调度（配合单调 `turn_generation` 丢弃被新事件抢占的过期分类结果）与 **Pending Blocker** 集合管理。当特定 **Harness** 的原生阻塞事件缺少唯一标识时（如 `claude` `PermissionRequest` 不带 `tool_use_id`），对应 **Adapter** 须在映射层合成稳定的伪 `blocker_id`，避免并行只读工具的 `turn.activity` 误清匿名阻塞导致状态抖动。
 - **宽容跃迁与可观测诊断**：缺失中间事件时 Reducer 直接确定性跃迁至目标态并记录 `skipped_intermediate` 诊断标记，保证永不卡死，同时保留规范主路径用于协议一致性测试与适配器盲区告警。
-- **高水位与快照协同纠偏**：通过 `event_id` 幂等去重、同源单调 `seq` 与跨源 `occurred_at`（配 `50ms` 并发抖动容忍窗口及源权威优先级/阶段序裁决）防御乱序；**State Snapshot** 负责冷启动基线、从 `stale` 复活与跨主态纠偏，但遵守“粗快照 `idle` 不回冲同回合 `finished (turn_completed)` / `waiting_input (awaiting_reply)`”与“同主态不降级精细 `State Reason`”两条保护原则。
-- **显式存活边界（`alive` vs `ended`）**：仅存活态（含 `finished (turn_completed)` 与存活交互态 `error`）会因失联/超时/PID 消失衰减为 `stale`；已终止态（`finished (exited)`、`finished (cancelled)`、确凿崩溃退出的 `error`）不再衰减为 `stale`，仅在显式 `--resume` 或协作唤醒时重返 `working`；进入 `stale` 的实例在收到有效新事件或活体快照时原地自愈复活。
+- **高水位与快照协同纠偏（含原型推演修正）**：通过 `event_id` 幂等去重、同源单调 `seq` 与跨源 `occurred_at`（配 `50ms` 并发抖动容忍窗口及源权威优先级/阶段序裁决）防御乱序；**State Snapshot** 负责冷启动基线、从 `stale` 复活与跨主态纠偏，并严格遵守四条保护原则：
+  1. 粗快照 `idle` 不回冲同回合已落定的 `finished (turn_completed)` 或 `waiting_input (awaiting_reply)`；
+  2. 任何来源的 `state.snapshot(idle)`（如 `agy` `swarm status` 对配额耗尽成员仍报 `waiting`）均不得将活跃 `error (alive)` 洗白回 `idle`，离开 `error (alive)` 必须凭真实推进（`turn.started` / `turn.activity` / `input.requested` / `state.snapshot(working|waiting_input)`）或显式中断/退出（`turn.interrupted` / `instance.ended`）；
+  3. 同 `Primary State` 下粗快照 `unknown` 不降级已有的精细 `State Reason`；
+  4. 已终止态（`ended`）拒绝低权威（`file_watcher`/`poller`）残留磁盘文件的 `state.snapshot(idle)` 复活。
+- **显式存活边界（`alive` vs `ended`）**：仅存活态（含 `finished (turn_completed)` 与存活交互态 `error`）会因失联/超时/PID 消失衰减为 `stale`；已终止态（`finished (exited)`、`finished (cancelled)`、确凿崩溃退出的 `error`）不再衰减为 `stale` 且免疫残留文件 `idle` 快照，仅在显式新一轮、`--resume`、协作唤醒或高权威活跃信号到达时重返 `working`；进入 `stale` 的实例在收到有效新事件或活体快照时原地自愈复活。
