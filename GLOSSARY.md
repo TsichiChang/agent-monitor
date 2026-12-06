@@ -72,6 +72,20 @@ _Avoid_: system agent, helper, daemon agent, narrator, monitor
 **Monitor Core** 基于某个 **Session** 内全部参与聚合的 **Agent Instance** 状态，按确定性优先级规则折算出的唯一顶层 **Primary State** 及其轻量健康摘要。
 _Avoid_: session status, rolled-up state, summary state, overall status
 
+### Local Transport
+
+**Ingest Endpoint**:
+本机同一用户下由 **Monitor Core** 独占监听的唯一单向接入端点，按 N-to-1 拓扑承接所有 **Adapter** 上报的观测消息。
+_Avoid_: server port, socket URL, collector address, broker
+
+**Ephemeral Adapter**:
+随单次原生事件短暂启动、无握手即发即退的 **Adapter** 运行形态；传输失败时静默丢弃而不阻塞 **Harness**，其连接正常关闭不表达失联语义。
+_Avoid_: hook script, one-shot sender, short-lived command
+
+**Persistent Adapter**:
+与观测周期共存、维持长连接持续上报的 **Adapter** 运行形态；断连重连后主动补发活跃 **Agent Instance** 的最新 **State Snapshot**，其非预期连接断开可作为即时失联线索。
+_Avoid_: daemon adapter, long-lived watcher, background plugin, bridge process
+
 ### Primary States
 
 **idle**:
