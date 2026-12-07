@@ -86,6 +86,20 @@ _Avoid_: hook script, one-shot sender, short-lived command
 与观测周期共存、维持长连接持续上报的 **Adapter** 运行形态；断连重连后主动补发活跃 **Agent Instance** 的最新 **State Snapshot**，其非预期连接断开可作为即时失联线索。
 _Avoid_: daemon adapter, long-lived watcher, background plugin, bridge process
 
+### Liveness & Recovery
+
+**Process Fingerprint**:
+由 **Adapter** 随观测消息附带并绑定至具体 **Agent Instance** 的本机操作系统进程身份凭证（包含进程号、进程启动时间及是否多实例共享进程标记），用于 **Monitor Core** 执行防进程号复用的非破坏性存活核验。
+_Avoid_: PID, process handle, proc info
+
+**Adapter Heartbeat**:
+由 **Persistent Adapter** 按连接周期发送的轻量保活消息，用于在合法业务静默期间续租该连接所观测的全部活跃 **Agent Instance**，取代按实例重复上报心跳。
+_Avoid_: keepalive, ping, instance heartbeat
+
+**Liveness Lease**:
+**Monitor Core** 为观测链路维护的存活有效期，用于严格区分“观测通道或进程仍存活但合法业务静默”与“观测失联触发 **stale**”。
+_Avoid_: inactivity timeout, idle timer, TTL
+
 ### Primary States
 
 **idle**:
