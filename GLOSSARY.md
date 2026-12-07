@@ -89,11 +89,11 @@ _Avoid_: daemon adapter, long-lived watcher, background plugin, bridge process
 ### Primary States
 
 **idle**:
-**Agent Instance** 仍存活、当前无活跃执行回合、未被人类阻塞，且尚未进入本轮完成态的待命状态（涵盖初始空会话、用户主动中断、暂歇等待异步后台任务或等待队友唤醒）。
+**Agent Instance** 仍存活、当前无活跃执行回合、未被人类阻塞，且尚未进入本轮完成态的待命状态（涵盖初始空会话、用户主动中断、回合暂歇等待异步子代理回调或协作休眠等待队友唤醒）。
 _Avoid_: ready, standing by, free
 
 **working**:
-**Agent Instance** 正在自主推进工作而无需人类介入的状态，涵盖常规推理与工具执行、限流重试、上下文压缩、同步等待子代理以及 **Turn-End Classifier** 同步判定窗口期。
+**Agent Instance** 正在自主推进工作而无需人类介入的状态，涵盖常规推理与工具执行、限流重试、上下文压缩、同步等待子代理、等待有限的 `awaited` 非 Agent 后台任务（排除常驻守护进程与周期定时任务）以及 **Turn-End Classifier** 同步判定窗口期。
 _Avoid_: busy, active, running, processing
 
 **waiting_input**:

@@ -30,6 +30,7 @@
      - 否则若 **Root Instance** 或任一 `alive` 参与节点为 `stale` → 顶层 `stale`；
      - 否则存在 **Root Instance** 时以 **Root Instance** 自身状态（`finished` 或 `idle`）为准；无主对等组存在存活 `finished` 或全员以 `finished` 终止时报 `finished`，否则 `idle`；已终止的 `finished (exited | cancelled)` 非 Root 节点始终不拉起顶层主态。
   - 聚合输出同步附带轻量健康摘要（如 `counts_by_state`、`has_degraded_nodes`、`attention_instances[]`、`root_state`）；`has_degraded_nodes` 与 `attention_instances[]` 同步排除已消化的历史 `ended (error)` 节点，且全员正常结束（`Root` 为 `finished (exited)` 且无存活孤儿子节点）不标记 `has_degraded_nodes`。
+  - **父子异步衔接防遮蔽与防闪烁（经 `#14` 调研确认）**：父实例等待异步子代理回调时在单实例层面归入 `idle (waiting_subagent)`（而非 `working`），从而保持顶层仅按 `Primary State` 归约且绝不遮蔽子节点 `error`/`stale`；当子代理结束、父实例即将被回调唤醒的极短空窗期，**Monitor Core** / 下游展示层可应用短续接宽限防抖（如 `2s`，遇 `waiting_input` / `error` / `stale` 立即短路）以消除 `working → idle → working` 闪烁。
 - **拓扑上报原语与动态拓扑策略（经原型推演定稿）**：
   - 在 `instance.started`、`state.snapshot` 中支持可选拓扑字段，并新增轻量 **Semantic Event** 原语 `topology.linked` 用于延迟补绑；**Monitor Core** 强制执行 `explicit > heuristic` 置信度覆写与派生边无环校验，并维护**悬空父边索引**——中途接入冷启动或并发到达场景下若已携带 `parent_instance_id` 的子节点先于父实例到达，父实例一旦出现即自动合并进父 **Session**，无需额外补发 `topology.linked`。
   - **延迟发现策略**：已确认的顶层会话保持 `0ms` 即时呈现；尚未拿到父边或父实例尚未到达的子节点进入 **`500ms` 合并缓冲**，窗口内父边或父实例到达即静默并入父 **Session** 消除卡片闪烁，超 `500ms` 后外发为临时独立 **Session** 并在权威边迟到时回退原子重挂合并。
