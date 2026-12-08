@@ -100,6 +100,14 @@ _Avoid_: keepalive, ping, instance heartbeat
 **Monitor Core** 为观测链路维护的存活有效期，用于严格区分“观测通道或进程仍存活但合法业务静默”与“观测失联触发 **stale**”。
 _Avoid_: inactivity timeout, idle timer, TTL
 
+**Sync Batch**:
+由 **Adapter** 在冷启动引导或断连重连期间显式界定起止的一组连续 **State Snapshot** 上报区间，用于声明全量或局部对账边界与冷启动拓扑收敛范围。
+_Avoid_: snapshot dump, bootstrap stream, resync window
+
+**Observability Blind Spot**:
+受特定 **Harness** 原生能力或接入形态限制、当前 **Adapter** 无法直接观测的运行态维度声明，用于在维持统一 **Primary State** 稳定的前提下向消费方诚实传达观测完整度。
+_Avoid_: missing feature, low confidence, partial mode
+
 ### Primary States
 
 **idle**:

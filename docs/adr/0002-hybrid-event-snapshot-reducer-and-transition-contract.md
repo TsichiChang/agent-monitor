@@ -15,7 +15,7 @@
 
 - **职责清晰收口**：**Adapter** 保持极简，仅将原生信号翻译为最小生命周期 **Semantic Event** 原语、**State Snapshot** 与心跳；**Monitor Core** 统一实现规范状态机、**Turn-End Classifier** 调度（配合单调 `turn_generation` 丢弃被新事件抢占的过期分类结果）与 **Pending Blocker** 集合管理。当特定 **Harness** 的原生阻塞事件缺少唯一标识时（如 `claude` `PermissionRequest` 不带 `tool_use_id`），对应 **Adapter** 须在映射层合成稳定的伪 `blocker_id`，避免并行只读工具的 `turn.activity` 误清匿名阻塞导致状态抖动。
 - **宽容跃迁与可观测诊断**：缺失中间事件时 Reducer 直接确定性跃迁至目标态并记录 `skipped_intermediate` 诊断标记，保证永不卡死，同时保留规范主路径用于协议一致性测试与适配器盲区告警。
-- **高水位与快照协同纠偏（含原型推演修正）**：通过 `event_id` 幂等去重、同源单调 `seq` 与跨源 `occurred_at`（配 `50ms` 并发抖动容忍窗口及源权威优先级/阶段序裁决）防御乱序；**State Snapshot** 负责冷启动基线、从 `stale` 复活与跨主态纠偏，并严格遵守四条保护原则：
+- **高水位与快照协同纠偏（含原型推演与中途接入修正）**：通过 `event_id` 幂等去重、同源单调 `seq`（按 `adapter_epoch` 界定进程代际，见 [ADR-0006](./0006-mid-stream-attach-bootstrap-sync-and-cutover-contract.md)）与跨源 `occurred_at`（配 `50ms` 并发抖动容忍窗口及源权威优先级/阶段序裁决）防御乱序；**State Snapshot** 负责冷启动基线、从 `stale` 复活与跨主态纠偏，迟到的低权威/过期冷启动快照即使被拒绝改写状态仍可执行单调元数据与拓扑补齐，并严格遵守四条保护原则：
   1. 粗快照 `idle` 不回冲同回合已落定的 `finished (turn_completed)` 或 `waiting_input (awaiting_reply)`；
   2. 任何来源的 `state.snapshot(idle)`（如 `agy` `swarm status` 对配额耗尽成员仍报 `waiting`）均不得将活跃 `error (alive)` 洗白回 `idle`，离开 `error (alive)` 必须凭真实推进（`turn.started` / `turn.activity` / `input.requested` / `state.snapshot(working|waiting_input)`）或显式中断/退出（`turn.interrupted` / `instance.ended`）；
   3. 同 `Primary State` 下粗快照 `unknown` 不降级已有的精细 `State Reason`；
