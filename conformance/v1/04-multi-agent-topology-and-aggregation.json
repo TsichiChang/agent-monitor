@@ -1,0 +1,442 @@
+{
+  "suite_id": "v1-04-multi-agent-topology-and-aggregation",
+  "protocol_version": "1.0",
+  "kind": "reducer_scenario",
+  "description": "Verifies dual-dimension topology, Auxiliary Instance isolation and waiting_input bubble-up, deterministic Aggregated State priority, ended (error) digestion watermarks (rooted & rootless), explicit > heuristic & cycle rejection, 500ms merge buffer, dangling-parent auto-merge, and orphan parent_lost retention.",
+  "cases": [
+    {
+      "id": "auxiliary-isolation-and-waiting-input-bubble-up",
+      "description": "Auxiliary Instance working does NOT pull top-level Session to working, but Auxiliary Instance waiting_input DOES bubble up to top-level waiting_input.",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T10:20:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "state.snapshot",
+            "event_id": "aux-1",
+            "occurred_at": "2026-12-08T10:20:00.000Z",
+            "adapter_id": "agy-acp",
+            "harness": "agy",
+            "source_kind": "acp",
+            "instance_id": "agy:coord",
+            "payload": {
+              "primary_state": "finished",
+              "reason": "turn_completed",
+              "lifecycle": "alive",
+              "topology": { "group_id": "swarm-1", "role": "coordinator", "participation": "participant" }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "state.snapshot",
+            "event_id": "aux-2",
+            "occurred_at": "2026-12-08T10:20:01.000Z",
+            "adapter_id": "agy-acp",
+            "harness": "agy",
+            "source_kind": "acp",
+            "instance_id": "agy:narrator",
+            "payload": {
+              "primary_state": "working",
+              "reason": "running",
+              "lifecycle": "alive",
+              "topology": {
+                "parent_instance_id": "agy:coord",
+                "group_id": "swarm-1",
+                "member_name": "narrator",
+                "participation": "auxiliary",
+                "link_confidence": "explicit"
+              }
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "sessions": {
+              "agy:coord": {
+                "aggregated_state": "finished",
+                "has_degraded_nodes": false,
+                "attention_instances": []
+              }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "hitl.requested",
+            "event_id": "aux-3",
+            "occurred_at": "2026-12-08T10:20:05.000Z",
+            "adapter_id": "agy-acp",
+            "harness": "agy",
+            "source_kind": "acp",
+            "instance_id": "agy:narrator",
+            "payload": {
+              "blocker_id": "aux-perm-1",
+              "kind": "permission_approval",
+              "summary": "Narrator requests screenshot permission"
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "sessions": {
+              "agy:coord": {
+                "aggregated_state": "waiting_input",
+                "attention_instances": ["agy:narrator"]
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "async-child-error-unmasked-and-root-interrupt-digestion",
+      "description": "Parent in idle (waiting_subagent) does NOT mask crashed child error; once Root receives turn.interrupted (Esc), historical ended (error) child exits aggregation and has_degraded_nodes becomes false.",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T10:21:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "idle.entered",
+            "event_id": "dig-1",
+            "occurred_at": "2026-12-08T10:21:00.000Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "instance_id": "codex:root",
+            "payload": { "reason": "waiting_subagent" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "instance.started",
+            "event_id": "dig-2",
+            "occurred_at": "2026-12-08T10:21:01.000Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "instance_id": "codex:child-1",
+            "payload": {
+              "topology": {
+                "parent_instance_id": "codex:root",
+                "participation": "participant",
+                "link_confidence": "explicit"
+              }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "instance.ended",
+            "event_id": "dig-3",
+            "occurred_at": "2026-12-08T10:21:05.000Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "instance_id": "codex:child-1",
+            "payload": { "reason": "crashed", "error_message": "Subagent OOM" }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "sessions": {
+              "codex:root": {
+                "aggregated_state": "error",
+                "root_state": "idle",
+                "has_degraded_nodes": true,
+                "attention_instances": ["codex:child-1"]
+              }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.interrupted",
+            "event_id": "dig-4",
+            "occurred_at": "2026-12-08T10:21:10.000Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "instance_id": "codex:root",
+            "payload": { "activity_summary": "User pressed Esc" }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "sessions": {
+              "codex:root": {
+                "aggregated_state": "idle",
+                "root_state": "idle",
+                "root_reason": "user_interrupted",
+                "has_degraded_nodes": false,
+                "attention_instances": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "rootless-peer-group-error-digestion",
+      "description": "In a rootless Collaboration Group (root_instance_id=null), a crashed peer causes top-level error until a surviving participant finishes a newer turn (finished/turn_completed).",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T10:22:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "state.snapshot",
+            "event_id": "peer-1",
+            "occurred_at": "2026-12-08T10:22:00.000Z",
+            "adapter_id": "pi-teams",
+            "harness": "pi",
+            "source_kind": "extension",
+            "instance_id": "pi:200:peer-a",
+            "payload": {
+              "primary_state": "idle",
+              "reason": "waiting_peer",
+              "lifecycle": "alive",
+              "topology": { "group_id": "team-alpha", "participation": "participant" }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "state.snapshot",
+            "event_id": "peer-2",
+            "occurred_at": "2026-12-08T10:22:01.000Z",
+            "adapter_id": "pi-teams",
+            "harness": "pi",
+            "source_kind": "extension",
+            "instance_id": "pi:201:peer-b",
+            "payload": {
+              "primary_state": "error",
+              "reason": "runtime_error",
+              "lifecycle": "ended",
+              "topology": { "group_id": "team-alpha", "participation": "participant" }
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "sessions": {
+              "group:pi:team-alpha": {
+                "root_instance_id": null,
+                "group_id": "team-alpha",
+                "aggregated_state": "error",
+                "has_degraded_nodes": true,
+                "attention_instances": ["pi:201:peer-b"]
+              }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.started",
+            "event_id": "peer-3",
+            "occurred_at": "2026-12-08T10:22:05.000Z",
+            "adapter_id": "pi-teams",
+            "harness": "pi",
+            "source_kind": "extension",
+            "instance_id": "pi:200:peer-a",
+            "payload": {}
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.ended",
+            "event_id": "peer-4",
+            "occurred_at": "2026-12-08T10:22:10.000Z",
+            "adapter_id": "pi-teams",
+            "harness": "pi",
+            "source_kind": "extension",
+            "instance_id": "pi:200:peer-a",
+            "payload": {}
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "sessions": {
+              "group:pi:team-alpha": {
+                "aggregated_state": "finished",
+                "has_degraded_nodes": false,
+                "attention_instances": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "dangling-parent-500ms-buffer-orphan-and-cycle-rejection",
+      "description": "Dangling child merges silently within 500ms when parent arrives; heuristic cycle is rejected; parent exiting leaves alive child in same Session with parent_lost=true driving working.",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T10:23:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "instance.started",
+            "event_id": "dp-1",
+            "occurred_at": "2026-12-08T10:23:00.000Z",
+            "adapter_id": "claude-watcher",
+            "harness": "claude",
+            "source_kind": "file_watcher",
+            "instance_id": "claude:sub-early",
+            "payload": {
+              "topology": {
+                "parent_instance_id": "claude:root-late",
+                "role": "subagent",
+                "link_confidence": "explicit"
+              }
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "session_count": 0
+          }
+        },
+        { "op": "clock_advance", "ms": 200 },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "instance.started",
+            "event_id": "dp-2",
+            "occurred_at": "2026-12-08T10:23:00.200Z",
+            "adapter_id": "claude-watcher",
+            "harness": "claude",
+            "source_kind": "file_watcher",
+            "instance_id": "claude:root-late",
+            "payload": {}
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "session_count": 1,
+            "instances": {
+              "claude:sub-early": {
+                "session_id": "claude:root-late",
+                "parent_instance_id": "claude:root-late"
+              }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "topology.linked",
+            "event_id": "dp-cycle",
+            "occurred_at": "2026-12-08T10:23:01.000Z",
+            "adapter_id": "claude-watcher",
+            "harness": "claude",
+            "source_kind": "file_watcher",
+            "instance_id": "claude:root-late",
+            "payload": {
+              "parent_instance_id": "claude:sub-early",
+              "link_confidence": "heuristic"
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.started",
+            "event_id": "dp-3",
+            "occurred_at": "2026-12-08T10:23:02.000Z",
+            "adapter_id": "claude-watcher",
+            "harness": "claude",
+            "source_kind": "file_watcher",
+            "instance_id": "claude:sub-early",
+            "payload": {}
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "instance.ended",
+            "event_id": "dp-4",
+            "occurred_at": "2026-12-08T10:23:03.000Z",
+            "adapter_id": "claude-watcher",
+            "harness": "claude",
+            "source_kind": "file_watcher",
+            "instance_id": "claude:root-late",
+            "payload": { "reason": "exited" }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "session_count": 1,
+            "diagnostics": { "cycle_rejected": 1 },
+            "instances": {
+              "claude:root-late": {
+                "parent_instance_id": null,
+                "primary_state": "finished",
+                "lifecycle": "ended"
+              },
+              "claude:sub-early": {
+                "session_id": "claude:root-late",
+                "parent_lost": true,
+                "primary_state": "working"
+              }
+            },
+            "sessions": {
+              "claude:root-late": {
+                "aggregated_state": "working",
+                "root_state": "finished",
+                "has_degraded_nodes": true
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

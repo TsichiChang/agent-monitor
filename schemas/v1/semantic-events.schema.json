@@ -1,0 +1,361 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-monitor.dev/schemas/v1/semantic-events.schema.json",
+  "title": "Agent Monitor v1 Instance-Level Semantic Events",
+  "description": "Payload and discriminator schemas for all 19 canonical instance-scoped Semantic Events.",
+  "type": "object",
+  "required": ["type", "payload"],
+  "oneOf": [
+    { "$ref": "#/$defs/InstanceStartedFrame" },
+    { "$ref": "#/$defs/InstanceEndedFrame" },
+    { "$ref": "#/$defs/TurnStartedFrame" },
+    { "$ref": "#/$defs/TurnActivityFrame" },
+    { "$ref": "#/$defs/TurnEndedFrame" },
+    { "$ref": "#/$defs/TurnInterruptedFrame" },
+    { "$ref": "#/$defs/RetryStartedFrame" },
+    { "$ref": "#/$defs/RetryEndedFrame" },
+    { "$ref": "#/$defs/CompactStartedFrame" },
+    { "$ref": "#/$defs/CompactEndedFrame" },
+    { "$ref": "#/$defs/SubagentWaitStartedFrame" },
+    { "$ref": "#/$defs/SubagentWaitEndedFrame" },
+    { "$ref": "#/$defs/BackgroundWaitStartedFrame" },
+    { "$ref": "#/$defs/BackgroundWaitEndedFrame" },
+    { "$ref": "#/$defs/HitlRequestedFrame" },
+    { "$ref": "#/$defs/HitlResolvedFrame" },
+    { "$ref": "#/$defs/IdleEnteredFrame" },
+    { "$ref": "#/$defs/ErrorOccurredFrame" },
+    { "$ref": "#/$defs/TopologyLinkedFrame" }
+  ],
+  "$defs": {
+    "InstanceStartedPayload": {
+      "type": "object",
+      "properties": {
+        "initial_reason": { "$ref": "common.schema.json#/$defs/InitialReason" },
+        "process": { "$ref": "common.schema.json#/$defs/ProcessFingerprint" },
+        "topology": { "$ref": "common.schema.json#/$defs/TopologyInfo" },
+        "metadata": { "$ref": "common.schema.json#/$defs/InstanceMetadata" },
+        "blind_spots": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/BlindSpot" },
+          "uniqueItems": true
+        }
+      }
+    },
+    "InstanceEndedPayload": {
+      "type": "object",
+      "required": ["reason"],
+      "properties": {
+        "reason": { "$ref": "common.schema.json#/$defs/EndReason" },
+        "exit_code": { "type": "integer" },
+        "error_code": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "error_message": { "$ref": "common.schema.json#/$defs/ShortText" },
+        "process": { "$ref": "common.schema.json#/$defs/ProcessFingerprint" }
+      }
+    },
+    "TurnStartedPayload": {
+      "type": "object",
+      "properties": {
+        "turn_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "activity_summary": { "$ref": "common.schema.json#/$defs/ShortText" },
+        "process": { "$ref": "common.schema.json#/$defs/ProcessFingerprint" },
+        "metadata": { "$ref": "common.schema.json#/$defs/InstanceMetadata" }
+      }
+    },
+    "TurnActivityPayload": {
+      "type": "object",
+      "properties": {
+        "turn_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tool_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "activity_summary": { "$ref": "common.schema.json#/$defs/ShortText" },
+        "process": { "$ref": "common.schema.json#/$defs/ProcessFingerprint" },
+        "metadata": { "$ref": "common.schema.json#/$defs/InstanceMetadata" }
+      }
+    },
+    "TurnEndedPayload": {
+      "type": "object",
+      "properties": {
+        "turn_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "last_assistant_excerpt": {
+          "type": "string",
+          "maxLength": 4096,
+          "description": "Tail-preserved excerpt (recommended <= 4 KiB UTF-8 bytes) for optional synchronous Turn-End Classifier."
+        },
+        "skip_classifier": {
+          "type": "boolean",
+          "default": false
+        },
+        "process": { "$ref": "common.schema.json#/$defs/ProcessFingerprint" },
+        "metadata": { "$ref": "common.schema.json#/$defs/InstanceMetadata" }
+      }
+    },
+    "TurnInterruptedPayload": {
+      "type": "object",
+      "properties": {
+        "turn_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "activity_summary": { "$ref": "common.schema.json#/$defs/ShortText" },
+        "process": { "$ref": "common.schema.json#/$defs/ProcessFingerprint" }
+      }
+    },
+    "RetryStartedPayload": {
+      "type": "object",
+      "properties": {
+        "attempt": { "type": "integer", "minimum": 1 },
+        "backoff_ms": { "type": "integer", "minimum": 0 },
+        "error_code": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "activity_summary": { "$ref": "common.schema.json#/$defs/ShortText" }
+      }
+    },
+    "RetryEndedPayload": {
+      "type": "object",
+      "properties": {
+        "succeeded": { "type": "boolean" },
+        "attempt": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "CompactStartedPayload": {
+      "type": "object",
+      "properties": {
+        "activity_summary": { "$ref": "common.schema.json#/$defs/ShortText" }
+      }
+    },
+    "CompactEndedPayload": {
+      "type": "object",
+      "properties": {
+        "activity_summary": { "$ref": "common.schema.json#/$defs/ShortText" }
+      }
+    },
+    "SubagentWaitStartedPayload": {
+      "type": "object",
+      "properties": {
+        "child_instance_ids": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/InstanceId" },
+          "uniqueItems": true
+        },
+        "activity_summary": { "$ref": "common.schema.json#/$defs/ShortText" }
+      }
+    },
+    "SubagentWaitEndedPayload": {
+      "type": "object",
+      "properties": {
+        "child_instance_ids": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/InstanceId" },
+          "uniqueItems": true
+        },
+        "activity_summary": { "$ref": "common.schema.json#/$defs/ShortText" }
+      }
+    },
+    "BackgroundWaitStartedPayload": {
+      "type": "object",
+      "properties": {
+        "background_task_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "background_tasks": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/BackgroundTask" }
+        },
+        "activity_summary": { "$ref": "common.schema.json#/$defs/ShortText" }
+      }
+    },
+    "BackgroundWaitEndedPayload": {
+      "type": "object",
+      "properties": {
+        "background_task_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "background_tasks": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/BackgroundTask" }
+        },
+        "activity_summary": { "$ref": "common.schema.json#/$defs/ShortText" }
+      }
+    },
+    "HitlRequestedPayload": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "blocker_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "kind": { "$ref": "common.schema.json#/$defs/HitlKind" },
+        "tool_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "summary": { "$ref": "common.schema.json#/$defs/ShortText" },
+        "process": { "$ref": "common.schema.json#/$defs/ProcessFingerprint" }
+      }
+    },
+    "HitlResolvedPayload": {
+      "type": "object",
+      "properties": {
+        "blocker_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "kind": { "$ref": "common.schema.json#/$defs/HitlKind" },
+        "resolution": { "$ref": "common.schema.json#/$defs/HitlResolution" },
+        "clear_all": { "type": "boolean", "default": false }
+      }
+    },
+    "IdleEnteredPayload": {
+      "type": "object",
+      "required": ["reason"],
+      "properties": {
+        "reason": { "$ref": "common.schema.json#/$defs/IdleEnteredReason" },
+        "activity_summary": { "$ref": "common.schema.json#/$defs/ShortText" },
+        "process": { "$ref": "common.schema.json#/$defs/ProcessFingerprint" }
+      }
+    },
+    "ErrorOccurredPayload": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "$ref": "common.schema.json#/$defs/ErrorKind" },
+        "fatal": { "type": "boolean", "default": false },
+        "error_code": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "error_message": { "$ref": "common.schema.json#/$defs/ShortText" },
+        "process": { "$ref": "common.schema.json#/$defs/ProcessFingerprint" }
+      }
+    },
+    "TopologyLinkedPayload": {
+      "type": "object",
+      "required": ["link_confidence"],
+      "anyOf": [
+        { "required": ["parent_instance_id"] },
+        { "required": ["group_id"] },
+        { "required": ["member_name"] },
+        { "required": ["role"] },
+        { "required": ["participation"] },
+        { "required": ["forked_from"] }
+      ],
+      "properties": {
+        "link_confidence": { "$ref": "common.schema.json#/$defs/LinkConfidence" },
+        "parent_instance_id": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "group_id": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "member_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "role": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "participation": { "$ref": "common.schema.json#/$defs/Participation" },
+        "forked_from": { "$ref": "common.schema.json#/$defs/SessionId" }
+      }
+    },
+    "InstanceStartedFrame": {
+      "properties": {
+        "type": { "const": "instance.started" },
+        "payload": { "$ref": "#/$defs/InstanceStartedPayload" }
+      }
+    },
+    "InstanceEndedFrame": {
+      "properties": {
+        "type": { "const": "instance.ended" },
+        "payload": { "$ref": "#/$defs/InstanceEndedPayload" }
+      }
+    },
+    "TurnStartedFrame": {
+      "properties": {
+        "type": { "const": "turn.started" },
+        "payload": { "$ref": "#/$defs/TurnStartedPayload" }
+      }
+    },
+    "TurnActivityFrame": {
+      "properties": {
+        "type": { "const": "turn.activity" },
+        "payload": { "$ref": "#/$defs/TurnActivityPayload" }
+      }
+    },
+    "TurnEndedFrame": {
+      "properties": {
+        "type": { "const": "turn.ended" },
+        "payload": { "$ref": "#/$defs/TurnEndedPayload" }
+      }
+    },
+    "TurnInterruptedFrame": {
+      "properties": {
+        "type": { "const": "turn.interrupted" },
+        "payload": { "$ref": "#/$defs/TurnInterruptedPayload" }
+      }
+    },
+    "RetryStartedFrame": {
+      "properties": {
+        "type": { "const": "retry.started" },
+        "payload": { "$ref": "#/$defs/RetryStartedPayload" }
+      }
+    },
+    "RetryEndedFrame": {
+      "properties": {
+        "type": { "const": "retry.ended" },
+        "payload": { "$ref": "#/$defs/RetryEndedPayload" }
+      }
+    },
+    "CompactStartedFrame": {
+      "properties": {
+        "type": { "const": "compact.started" },
+        "payload": { "$ref": "#/$defs/CompactStartedPayload" }
+      }
+    },
+    "CompactEndedFrame": {
+      "properties": {
+        "type": { "const": "compact.ended" },
+        "payload": { "$ref": "#/$defs/CompactEndedPayload" }
+      }
+    },
+    "SubagentWaitStartedFrame": {
+      "properties": {
+        "type": { "const": "subagent_wait.started" },
+        "payload": { "$ref": "#/$defs/SubagentWaitStartedPayload" }
+      }
+    },
+    "SubagentWaitEndedFrame": {
+      "properties": {
+        "type": { "const": "subagent_wait.ended" },
+        "payload": { "$ref": "#/$defs/SubagentWaitEndedPayload" }
+      }
+    },
+    "BackgroundWaitStartedFrame": {
+      "properties": {
+        "type": { "const": "background_wait.started" },
+        "payload": { "$ref": "#/$defs/BackgroundWaitStartedPayload" }
+      }
+    },
+    "BackgroundWaitEndedFrame": {
+      "properties": {
+        "type": { "const": "background_wait.ended" },
+        "payload": { "$ref": "#/$defs/BackgroundWaitEndedPayload" }
+      }
+    },
+    "HitlRequestedFrame": {
+      "properties": {
+        "type": { "const": "hitl.requested" },
+        "payload": { "$ref": "#/$defs/HitlRequestedPayload" }
+      }
+    },
+    "HitlResolvedFrame": {
+      "properties": {
+        "type": { "const": "hitl.resolved" },
+        "payload": { "$ref": "#/$defs/HitlResolvedPayload" }
+      }
+    },
+    "IdleEnteredFrame": {
+      "properties": {
+        "type": { "const": "idle.entered" },
+        "payload": { "$ref": "#/$defs/IdleEnteredPayload" }
+      }
+    },
+    "ErrorOccurredFrame": {
+      "properties": {
+        "type": { "const": "error.occurred" },
+        "payload": { "$ref": "#/$defs/ErrorOccurredPayload" }
+      }
+    },
+    "TopologyLinkedFrame": {
+      "properties": {
+        "type": { "const": "topology.linked" },
+        "payload": { "$ref": "#/$defs/TopologyLinkedPayload" }
+      }
+    }
+  }
+}

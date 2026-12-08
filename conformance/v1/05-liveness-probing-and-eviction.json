@@ -1,0 +1,360 @@
+{
+  "suite_id": "v1-05-liveness-probing-and-eviction",
+  "protocol_version": "1.0",
+  "kind": "reducer_scenario",
+  "description": "Verifies connection-level Adapter Heartbeat, business silence immunity, 30m blind-spot fallback, unidirectional ProcessFingerprint semantics, unexpected EOF dead-process 0ms short-circuit vs 5s reconnect grace, graceful adapter.bye OR handoff, stale convergence & resurrection blocker reset, and atomic Session eviction.",
+  "cases": [
+    {
+      "id": "business-silence-immunity-and-exclusive-process-fingerprint",
+      "description": "working (waiting_background) running for 90 minutes with alive exclusive ProcessFingerprint (shared=false) MUST stay working; when OS probe confirms process dead, transitions immediately to stale (process_lost).",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T11:00:00.000Z" },
+        { "op": "process_probe", "pid": 9001, "started_at": "2026-12-08T10:59:00.000Z", "alive": true },
+        {
+          "op": "frame",
+          "connection_id": "ephem-1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "background_wait.started",
+            "event_id": "lv-1",
+            "occurred_at": "2026-12-08T11:00:00.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:long-bg",
+            "payload": {
+              "background_task_count": 1,
+              "background_tasks": [
+                { "id": "full-test", "label": "pytest -n auto", "started_at": "2026-12-08T11:00:00.000Z" }
+              ]
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "ephem-2",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.activity",
+            "event_id": "lv-2",
+            "occurred_at": "2026-12-08T11:00:01.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:long-bg",
+            "payload": {
+              "process": { "pid": 9001, "started_at": "2026-12-08T10:59:00.000Z", "shared": false }
+            }
+          }
+        },
+        { "op": "connection_eof", "connection_id": "ephem-2" },
+        { "op": "clock_advance", "ms": 5400000 },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "claude:long-bg": {
+                "primary_state": "working",
+                "reason": "waiting_background",
+                "lifecycle": "alive",
+                "background_task_count": 1
+              }
+            }
+          }
+        },
+        { "op": "process_probe", "pid": 9001, "started_at": "2026-12-08T10:59:00.000Z", "alive": false },
+        { "op": "clock_advance", "ms": 15000 },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "claude:long-bg": {
+                "primary_state": "stale",
+                "reason": "process_lost",
+                "lifecycle": "alive"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "unexpected-eof-0ms-dead-shortcircuit-vs-5s-grace-and-resurrection-clears-blockers",
+      "description": "Unexpected EOF with dead ProcessFingerprint short-circuits in 0ms to stale (process_lost); without dead process waits 5s grace then stale (adapter_disconnected); resurrection from stale clears old Pending Blockers.",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T12:00:00.000Z" },
+        { "op": "process_probe", "pid": 7700, "started_at": "2026-12-08T11:59:00.000Z", "alive": true },
+        {
+          "op": "frame",
+          "connection_id": "p-conn-1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "adapter.hello",
+            "event_id": "eof-h1",
+            "occurred_at": "2026-12-08T12:00:00.000Z",
+            "adapter_id": "pi-ext",
+            "harness": "pi",
+            "source_kind": "extension",
+            "seq": 1,
+            "payload": { "connection_mode": "persistent", "adapter_epoch": "ep-a" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "p-conn-1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "hitl.requested",
+            "event_id": "eof-1",
+            "occurred_at": "2026-12-08T12:00:01.000Z",
+            "adapter_id": "pi-ext",
+            "harness": "pi",
+            "source_kind": "extension",
+            "instance_id": "pi:7700:s-shared",
+            "seq": 2,
+            "payload": {
+              "blocker_id": "old-perm-1",
+              "kind": "permission_approval",
+              "process": { "pid": 7700, "started_at": "2026-12-08T11:59:00.000Z", "shared": true }
+            }
+          }
+        },
+        { "op": "connection_eof", "connection_id": "p-conn-1" },
+        { "op": "clock_advance", "ms": 3000 },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "pi:7700:s-shared": {
+                "primary_state": "waiting_input",
+                "reason": "permission_approval"
+              }
+            }
+          }
+        },
+        { "op": "clock_advance", "ms": 2000 },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "pi:7700:s-shared": {
+                "primary_state": "stale",
+                "reason": "adapter_disconnected"
+              }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "p-conn-2",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.activity",
+            "event_id": "eof-resurrect",
+            "occurred_at": "2026-12-08T12:00:10.000Z",
+            "adapter_id": "pi-ext",
+            "harness": "pi",
+            "source_kind": "extension",
+            "instance_id": "pi:7700:s-shared",
+            "payload": { "activity_summary": "Resumed after reconnect" }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "pi:7700:s-shared": {
+                "primary_state": "working",
+                "reason": "running",
+                "pending_blockers": []
+              }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "p-conn-3",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "adapter.hello",
+            "event_id": "eof-h3",
+            "occurred_at": "2026-12-08T12:00:11.000Z",
+            "adapter_id": "pi-ext",
+            "harness": "pi",
+            "source_kind": "extension",
+            "seq": 1,
+            "payload": { "connection_mode": "persistent", "adapter_epoch": "ep-b" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "p-conn-3",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.activity",
+            "event_id": "eof-bind3",
+            "occurred_at": "2026-12-08T12:00:12.000Z",
+            "adapter_id": "pi-ext",
+            "harness": "pi",
+            "source_kind": "extension",
+            "instance_id": "pi:7700:s-shared",
+            "seq": 2,
+            "payload": {}
+          }
+        },
+        { "op": "process_probe", "pid": 7700, "started_at": "2026-12-08T11:59:00.000Z", "alive": false },
+        { "op": "connection_eof", "connection_id": "p-conn-3" },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "pi:7700:s-shared": {
+                "primary_state": "stale",
+                "reason": "process_lost"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "stale-inplace-crash-convergence-and-atomic-session-eviction",
+      "description": "stale converges in-place to ended error (runtime_error) upon late crash proof; Session atomic eviction starts only when all members are ended/stale (15m for all-ended, 30m when containing stale).",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T13:00:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "p-conn",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "adapter.hello",
+            "event_id": "ev-h",
+            "occurred_at": "2026-12-08T13:00:00.000Z",
+            "adapter_id": "pi-ext",
+            "harness": "pi",
+            "source_kind": "extension",
+            "seq": 1,
+            "payload": { "connection_mode": "persistent", "adapter_epoch": "ep-ev-1" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "p-conn",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.started",
+            "event_id": "ev-1",
+            "occurred_at": "2026-12-08T13:00:01.000Z",
+            "adapter_id": "pi-ext",
+            "harness": "pi",
+            "source_kind": "extension",
+            "instance_id": "pi:8800:s-crash",
+            "seq": 2,
+            "payload": {}
+          }
+        },
+        { "op": "clock_advance", "ms": 30000 },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "pi:8800:s-crash": {
+                "primary_state": "stale",
+                "reason": "heartbeat_timeout",
+                "lifecycle": "alive"
+              }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "crash-watcher",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "instance.ended",
+            "event_id": "ev-crash-proof",
+            "occurred_at": "2026-12-08T13:00:35.000Z",
+            "adapter_id": "pi-crash-watcher",
+            "harness": "pi",
+            "source_kind": "file_watcher",
+            "instance_id": "pi:8800:s-crash",
+            "payload": {
+              "reason": "crashed",
+              "error_code": "SIGSEGV",
+              "error_message": "Matched crashes.json entry"
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "pi:8800:s-crash": {
+                "primary_state": "error",
+                "reason": "runtime_error",
+                "lifecycle": "ended"
+              }
+            },
+            "sessions": {
+              "pi:8800:s-crash": {
+                "archived": false
+              }
+            }
+          }
+        },
+        { "op": "clock_advance", "ms": 900000 },
+        {
+          "op": "assert",
+          "expect": {
+            "sessions": {
+              "pi:8800:s-crash": {
+                "archived": true
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "unprotected-blind-spot-working-30m-safety-net",
+      "description": "A working instance with neither Persistent Adapter heartbeat nor exclusive ProcessFingerprint decays to stale (heartbeat_timeout) after 30 minutes.",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T14:00:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "ephem-only",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.started",
+            "event_id": "bs-1",
+            "occurred_at": "2026-12-08T14:00:00.000Z",
+            "adapter_id": "agy-hook",
+            "harness": "agy",
+            "source_kind": "hook",
+            "instance_id": "agy:no-pid",
+            "payload": {}
+          }
+        },
+        { "op": "connection_eof", "connection_id": "ephem-only" },
+        { "op": "clock_advance", "ms": 1799000 },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "agy:no-pid": { "primary_state": "working", "reason": "running" }
+            }
+          }
+        },
+        { "op": "clock_advance", "ms": 2000 },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "agy:no-pid": { "primary_state": "stale", "reason": "heartbeat_timeout" }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

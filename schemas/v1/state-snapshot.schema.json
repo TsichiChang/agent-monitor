@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-monitor.dev/schemas/v1/state-snapshot.schema.json",
+  "title": "Agent Monitor v1 State Snapshot Frame",
+  "description": "Schema for the instance-scoped state.snapshot message used for bootstrap, reconnect replay, stale resurrection, and cross-state reconciliation.",
+  "type": "object",
+  "required": ["type", "payload"],
+  "properties": {
+    "type": {
+      "const": "state.snapshot"
+    },
+    "payload": {
+      "$ref": "#/$defs/StateSnapshotPayload"
+    }
+  },
+  "$defs": {
+    "StateSnapshotPayload": {
+      "type": "object",
+      "required": ["primary_state", "lifecycle"],
+      "properties": {
+        "primary_state": {
+          "$ref": "common.schema.json#/$defs/PrimaryState"
+        },
+        "reason": {
+          "$ref": "common.schema.json#/$defs/StateReason"
+        },
+        "lifecycle": {
+          "$ref": "common.schema.json#/$defs/Lifecycle"
+        },
+        "pending_blockers": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/PendingBlocker"
+          },
+          "description": "Presence (including []) asserts blocker visibility and performs full replacement; omission means blocker state is unknown and MUST NOT clear existing blockers."
+        },
+        "background_task_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "background_tasks": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/BackgroundTask"
+          }
+        },
+        "process": {
+          "$ref": "common.schema.json#/$defs/ProcessFingerprint"
+        },
+        "topology": {
+          "$ref": "common.schema.json#/$defs/TopologyInfo"
+        },
+        "metadata": {
+          "$ref": "common.schema.json#/$defs/InstanceMetadata"
+        },
+        "confidence": {
+          "$ref": "common.schema.json#/$defs/Confidence",
+          "default": "authoritative"
+        },
+        "blind_spots": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/BlindSpot"
+          },
+          "uniqueItems": true
+        },
+        "sync_id": {
+          "$ref": "common.schema.json#/$defs/SyncId"
+        },
+        "activity_summary": {
+          "$ref": "common.schema.json#/$defs/ShortText"
+        },
+        "error_code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "error_message": {
+          "$ref": "common.schema.json#/$defs/ShortText"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "lifecycle": { "const": "ended" }
+            },
+            "required": ["lifecycle"]
+          },
+          "then": {
+            "properties": {
+              "primary_state": {
+                "enum": ["finished", "error"]
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

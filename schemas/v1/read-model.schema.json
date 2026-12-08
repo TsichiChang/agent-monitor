@@ -1,0 +1,216 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-monitor.dev/schemas/v1/read-model.schema.json",
+  "title": "Agent Monitor v1 Canonical Read Model",
+  "description": "Transport-agnostic Canonical Read Model produced by Monitor Core: InstanceState, SessionAggregate (with inline instances[]), and MonitorSnapshot.",
+  "oneOf": [
+    { "$ref": "#/$defs/MonitorSnapshot" },
+    { "$ref": "#/$defs/SessionAggregate" },
+    { "$ref": "#/$defs/InstanceState" }
+  ],
+  "$defs": {
+    "StateCounts": {
+      "type": "object",
+      "required": ["idle", "working", "waiting_input", "finished", "error", "stale"],
+      "properties": {
+        "idle": { "type": "integer", "minimum": 0 },
+        "working": { "type": "integer", "minimum": 0 },
+        "waiting_input": { "type": "integer", "minimum": 0 },
+        "finished": { "type": "integer", "minimum": 0 },
+        "error": { "type": "integer", "minimum": 0 },
+        "stale": { "type": "integer", "minimum": 0 }
+      },
+      "description": "Per-Primary-State counts of participating instances in a Session."
+    },
+    "InstanceDiagnostics": {
+      "type": "object",
+      "properties": {
+        "skipped_intermediate": {
+          "type": "boolean",
+          "description": "True when the latest transition skipped canonical intermediate events."
+        },
+        "high_water_occurred_at": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "active_sources": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/AdapterId" },
+          "uniqueItems": true
+        }
+      }
+    },
+    "InstanceState": {
+      "type": "object",
+      "required": [
+        "instance_id",
+        "session_id",
+        "harness",
+        "primary_state",
+        "reason",
+        "lifecycle",
+        "state_since",
+        "last_seen_at",
+        "turn_generation",
+        "pending_blockers",
+        "background_task_count",
+        "background_tasks",
+        "confidence",
+        "blind_spots",
+        "participation",
+        "parent_instance_id",
+        "group_id",
+        "parent_lost",
+        "metadata"
+      ],
+      "properties": {
+        "instance_id": { "$ref": "common.schema.json#/$defs/InstanceId" },
+        "session_id": { "$ref": "common.schema.json#/$defs/SessionId" },
+        "harness": { "$ref": "common.schema.json#/$defs/Harness" },
+        "primary_state": { "$ref": "common.schema.json#/$defs/PrimaryState" },
+        "reason": { "$ref": "common.schema.json#/$defs/CanonicalStateReason" },
+        "lifecycle": { "$ref": "common.schema.json#/$defs/Lifecycle" },
+        "state_since": { "$ref": "common.schema.json#/$defs/Timestamp" },
+        "last_seen_at": { "$ref": "common.schema.json#/$defs/Timestamp" },
+        "turn_generation": { "type": "integer", "minimum": 0 },
+        "pending_blockers": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/PendingBlocker" }
+        },
+        "background_task_count": { "type": "integer", "minimum": 0 },
+        "background_tasks": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/BackgroundTask" }
+        },
+        "confidence": { "$ref": "common.schema.json#/$defs/Confidence" },
+        "blind_spots": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/BlindSpot" },
+          "uniqueItems": true
+        },
+        "participation": { "$ref": "common.schema.json#/$defs/Participation" },
+        "parent_instance_id": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "group_id": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "member_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "role": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "forked_from": { "$ref": "common.schema.json#/$defs/SessionId" },
+        "parent_lost": { "type": "boolean" },
+        "process": {
+          "anyOf": [
+            { "$ref": "common.schema.json#/$defs/ProcessFingerprint" },
+            { "type": "null" }
+          ]
+        },
+        "metadata": { "$ref": "common.schema.json#/$defs/InstanceMetadata" },
+        "activity_summary": { "$ref": "common.schema.json#/$defs/ShortText" },
+        "error_code": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "error_message": { "$ref": "common.schema.json#/$defs/ShortText" },
+        "diagnostics": { "$ref": "#/$defs/InstanceDiagnostics" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "lifecycle": { "const": "ended" }
+            },
+            "required": ["lifecycle"]
+          },
+          "then": {
+            "properties": {
+              "primary_state": {
+                "enum": ["finished", "error"]
+              }
+            }
+          }
+        }
+      ],
+      "description": "Canonical read model for a single Agent Instance."
+    },
+    "SessionAggregate": {
+      "type": "object",
+      "required": [
+        "session_id",
+        "harness",
+        "root_instance_id",
+        "group_id",
+        "aggregated_state",
+        "root_state",
+        "root_reason",
+        "has_degraded_nodes",
+        "counts_by_state",
+        "attention_instances",
+        "archived",
+        "updated_at",
+        "instances"
+      ],
+      "properties": {
+        "session_id": { "$ref": "common.schema.json#/$defs/SessionId" },
+        "harness": { "$ref": "common.schema.json#/$defs/Harness" },
+        "root_instance_id": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "group_id": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "aggregated_state": { "$ref": "common.schema.json#/$defs/PrimaryState" },
+        "root_state": {
+          "anyOf": [
+            { "$ref": "common.schema.json#/$defs/PrimaryState" },
+            { "type": "null" }
+          ]
+        },
+        "root_reason": {
+          "anyOf": [
+            { "$ref": "common.schema.json#/$defs/CanonicalStateReason" },
+            { "type": "null" }
+          ]
+        },
+        "has_degraded_nodes": { "type": "boolean" },
+        "counts_by_state": { "$ref": "#/$defs/StateCounts" },
+        "attention_instances": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/InstanceId" },
+          "uniqueItems": true
+        },
+        "archived": { "type": "boolean" },
+        "updated_at": { "$ref": "common.schema.json#/$defs/Timestamp" },
+        "eviction_scheduled_at": {
+          "anyOf": [
+            { "$ref": "common.schema.json#/$defs/Timestamp" },
+            { "type": "null" }
+          ]
+        },
+        "instances": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/InstanceState" },
+          "minItems": 1
+        }
+      },
+      "description": "Canonical top-level Session aggregate view with inline instances[]."
+    },
+    "MonitorSnapshot": {
+      "type": "object",
+      "required": ["schema_version", "captured_at", "sessions"],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "captured_at": { "$ref": "common.schema.json#/$defs/Timestamp" },
+        "sessions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SessionAggregate" }
+        }
+      },
+      "description": "Complete point-in-time read-model snapshot across all active or archived Sessions."
+    }
+  }
+}

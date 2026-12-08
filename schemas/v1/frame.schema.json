@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-monitor.dev/schemas/v1/frame.schema.json",
+  "title": "Agent Monitor v1 Inbound Wire Frame",
+  "description": "Top-level entry schema validating a single inbound NDJSON wire frame as strictly either a ConnectionFrame (adapter.*, no instance_id) or an InstanceFrame (non-adapter.*, required instance_id).",
+  "oneOf": [
+    { "$ref": "#/$defs/ConnectionFrame" },
+    { "$ref": "#/$defs/InstanceFrame" }
+  ],
+  "$defs": {
+    "ConnectionFrame": {
+      "allOf": [
+        { "$ref": "envelope.schema.json#/$defs/ConnectionEnvelope" },
+        { "$ref": "adapter-events.schema.json" }
+      ],
+      "description": "A connection-scoped adapter.* frame without top-level instance_id."
+    },
+    "InstanceFrame": {
+      "allOf": [
+        { "$ref": "envelope.schema.json#/$defs/InstanceEnvelope" },
+        {
+          "oneOf": [
+            { "$ref": "semantic-events.schema.json" },
+            { "$ref": "state-snapshot.schema.json" }
+          ]
+        }
+      ],
+      "description": "An instance-scoped Semantic Event or State Snapshot frame with required top-level instance_id."
+    }
+  }
+}

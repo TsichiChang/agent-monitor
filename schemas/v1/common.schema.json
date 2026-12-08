@@ -1,0 +1,348 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-monitor.dev/schemas/v1/common.schema.json",
+  "title": "Agent Monitor v1 Common Definitions",
+  "description": "Shared primitives, canonical enums, tolerant-reader string types, and reusable composite structures for Agent Monitor Protocol v1.0.",
+  "$defs": {
+    "ProtocolVersion": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+$",
+      "examples": ["1.0"],
+      "description": "MAJOR.MINOR protocol version string. v1.0 uses \"1.0\"."
+    },
+    "MessageType": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$",
+      "description": "Dot-delimited snake_case message type identifier."
+    },
+    "Timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$",
+      "examples": ["2026-12-08T10:00:00.000Z"],
+      "description": "RFC 3339 UTC timestamp (millisecond precision recommended, Z suffix required)."
+    },
+    "EventId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Opaque event identifier unique per adapter_id for bounded-window idempotent deduplication."
+    },
+    "AdapterId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Opaque identifier of the emitting Adapter instance."
+    },
+    "AdapterEpoch": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Per-process generation token rotated whenever a Persistent Adapter process restarts."
+    },
+    "InstanceId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Opaque canonical identifier of a single Agent Instance."
+    },
+    "SessionId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Opaque canonical identifier of a top-level Session."
+    },
+    "SyncId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Opaque identifier correlating frames within one Sync Batch."
+    },
+    "GroupId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Opaque identifier of a Collaboration Group within a Harness."
+    },
+    "Harness": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+      "examples": ["claude", "codex", "agy", "pi"],
+      "description": "Lowercase Harness slug. v1 first-class canonical values are claude, codex, agy, and pi."
+    },
+    "SourceKind": {
+      "type": "string",
+      "enum": ["daemon", "extension", "acp", "hook", "file_watcher", "poller"],
+      "description": "Observation source category determining authority precedence in concurrency tie-breaks."
+    },
+    "PrimaryState": {
+      "type": "string",
+      "enum": ["idle", "working", "waiting_input", "finished", "error", "stale"],
+      "description": "Canonical six-state Primary State enum."
+    },
+    "Lifecycle": {
+      "type": "string",
+      "enum": ["alive", "ended"],
+      "description": "Orthogonal instance lifecycle flag distinguishing live/decayable states from terminated states."
+    },
+    "CanonicalStateReason": {
+      "type": "string",
+      "enum": [
+        "initialized",
+        "user_interrupted",
+        "waiting_subagent",
+        "waiting_peer",
+        "running",
+        "retrying",
+        "compacting",
+        "waiting_background",
+        "classifying",
+        "permission_approval",
+        "user_question",
+        "auth_or_trust",
+        "awaiting_reply",
+        "turn_completed",
+        "exited",
+        "cancelled",
+        "api_error",
+        "quota_exhausted",
+        "runtime_error",
+        "heartbeat_timeout",
+        "adapter_disconnected",
+        "process_lost",
+        "unknown"
+      ],
+      "description": "All v1.0 canonical State Reason values across the six Primary States."
+    },
+    "StateReason": {
+      "anyOf": [
+        { "$ref": "#/$defs/CanonicalStateReason" },
+        {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$"
+        }
+      ],
+      "description": "Tolerant-reader State Reason. Unknown 1.x snake_case values MUST be normalized to \"unknown\" by Monitor Core."
+    },
+    "HitlKind": {
+      "type": "string",
+      "enum": ["permission_approval", "user_question", "auth_or_trust"],
+      "description": "Structured human-in-the-loop blocker kind."
+    },
+    "HitlResolution": {
+      "type": "string",
+      "enum": ["approved", "denied", "answered", "dismissed", "unknown"],
+      "description": "Outcome of resolving a Pending Blocker."
+    },
+    "ErrorKind": {
+      "type": "string",
+      "enum": ["api_error", "quota_exhausted", "runtime_error", "unknown"],
+      "description": "Canonical error State Reason values."
+    },
+    "EndReason": {
+      "type": "string",
+      "enum": ["exited", "cancelled", "crashed"],
+      "description": "Terminal reason for instance.ended."
+    },
+    "IdleEnteredReason": {
+      "type": "string",
+      "enum": ["waiting_subagent", "waiting_peer"],
+      "description": "Explicit non-turn-end idle transition reason."
+    },
+    "InitialReason": {
+      "type": "string",
+      "enum": ["initialized", "unknown"],
+      "description": "Optional initial State Reason for instance.started."
+    },
+    "Confidence": {
+      "type": "string",
+      "enum": ["authoritative", "inferred"],
+      "description": "Orthogonal observation confidence level."
+    },
+    "CanonicalBlindSpot": {
+      "type": "string",
+      "enum": [
+        "approval_state",
+        "user_question",
+        "subagent_topology",
+        "transient_retry",
+        "turn_boundary",
+        "background_tasks",
+        "process_liveness"
+      ],
+      "description": "Canonical v1.0 Observability Blind Spot dimensions."
+    },
+    "BlindSpot": {
+      "anyOf": [
+        { "$ref": "#/$defs/CanonicalBlindSpot" },
+        {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$"
+        }
+      ],
+      "description": "Tolerant-reader Observability Blind Spot identifier."
+    },
+    "Participation": {
+      "type": "string",
+      "enum": ["participant", "auxiliary"],
+      "description": "Aggregation participation tier (auxiliary only bubbles up on waiting_input)."
+    },
+    "LinkConfidence": {
+      "type": "string",
+      "enum": ["explicit", "heuristic"],
+      "description": "Topology edge confidence (explicit overrides heuristic)."
+    },
+    "SyncReason": {
+      "type": "string",
+      "enum": ["bootstrap", "reconnect", "resync"],
+      "description": "Trigger reason for a Sync Batch."
+    },
+    "SyncScope": {
+      "type": "string",
+      "enum": ["full", "partial"],
+      "description": "Reconciliation scope for a Sync Batch."
+    },
+    "ShortText": {
+      "type": "string",
+      "maxLength": 512,
+      "description": "Lightweight summary text (recommended head-truncated to 512 UTF-8 bytes)."
+    },
+    "ProcessFingerprint": {
+      "type": "object",
+      "required": ["pid", "started_at"],
+      "properties": {
+        "pid": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Local OS process ID."
+        },
+        "started_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "OS process start time in RFC 3339 UTC to guard against PID reuse."
+        },
+        "shared": {
+          "type": "boolean",
+          "default": false,
+          "description": "True when multiple Agent Instances share this host OS process."
+        }
+      },
+      "description": "Local OS process identity bound to an Agent Instance for non-destructive liveness verification."
+    },
+    "PendingBlocker": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "blocker_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Stable blocker identifier (native or Adapter-synthesized) protecting against concurrent turn.activity."
+        },
+        "kind": {
+          "$ref": "#/$defs/HitlKind"
+        },
+        "summary": {
+          "$ref": "#/$defs/ShortText"
+        },
+        "tool_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "requested_at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "description": "An unresolved human-in-the-loop blocker on a single Agent Instance."
+    },
+    "BackgroundTask": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "label": {
+          "$ref": "#/$defs/ShortText"
+        },
+        "started_at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "description": "Lightweight descriptor for a finite awaited non-agent background task."
+    },
+    "TopologyInfo": {
+      "type": "object",
+      "properties": {
+        "session_hint": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "parent_instance_id": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "group_id": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "member_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "participation": {
+          "$ref": "#/$defs/Participation"
+        },
+        "link_confidence": {
+          "$ref": "#/$defs/LinkConfidence"
+        },
+        "forked_from": {
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "description": "Dual-dimension multi-agent topology attributes."
+    },
+    "InstanceMetadata": {
+      "type": "object",
+      "properties": {
+        "cwd": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "workspace_root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "title": {
+          "$ref": "#/$defs/ShortText"
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "harness_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      },
+      "description": "Whitelisted lightweight display metadata for an Agent Instance."
+    },
+    "ExtensionMap": {
+      "type": "object",
+      "description": "Opaque vendor/experimental extension bag ignored by Monitor Core reducer logic."
+    }
+  }
+}

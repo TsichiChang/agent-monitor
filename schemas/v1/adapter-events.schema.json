@@ -1,0 +1,136 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-monitor.dev/schemas/v1/adapter-events.schema.json",
+  "title": "Agent Monitor v1 Connection-Level Adapter Events",
+  "description": "Payload and discriminator schemas for the 5 connection-scoped adapter.* messages.",
+  "type": "object",
+  "required": ["type", "payload"],
+  "oneOf": [
+    { "$ref": "#/$defs/AdapterHelloFrame" },
+    { "$ref": "#/$defs/AdapterByeFrame" },
+    { "$ref": "#/$defs/AdapterHeartbeatFrame" },
+    { "$ref": "#/$defs/AdapterSyncStartFrame" },
+    { "$ref": "#/$defs/AdapterSyncEndFrame" }
+  ],
+  "$defs": {
+    "AdapterHelloPayload": {
+      "type": "object",
+      "required": ["connection_mode", "adapter_epoch"],
+      "properties": {
+        "connection_mode": {
+          "const": "persistent"
+        },
+        "adapter_epoch": {
+          "$ref": "common.schema.json#/$defs/AdapterEpoch"
+        },
+        "adapter_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "default_blind_spots": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/BlindSpot"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "AdapterByePayload": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "AdapterHeartbeatPayload": {
+      "type": "object",
+      "properties": {
+        "interval_ms": {
+          "type": "integer",
+          "minimum": 1000
+        },
+        "active_instance_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dropped_count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "AdapterSyncStartPayload": {
+      "type": "object",
+      "required": ["sync_id", "reason", "scope"],
+      "properties": {
+        "sync_id": {
+          "$ref": "common.schema.json#/$defs/SyncId"
+        },
+        "reason": {
+          "$ref": "common.schema.json#/$defs/SyncReason"
+        },
+        "scope": {
+          "$ref": "common.schema.json#/$defs/SyncScope"
+        }
+      }
+    },
+    "AdapterSyncEndPayload": {
+      "type": "object",
+      "required": ["sync_id", "reason", "scope"],
+      "properties": {
+        "sync_id": {
+          "$ref": "common.schema.json#/$defs/SyncId"
+        },
+        "reason": {
+          "$ref": "common.schema.json#/$defs/SyncReason"
+        },
+        "scope": {
+          "$ref": "common.schema.json#/$defs/SyncScope"
+        },
+        "snapshot_count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "AdapterHelloFrame": {
+      "properties": {
+        "type": { "const": "adapter.hello" },
+        "payload": { "$ref": "#/$defs/AdapterHelloPayload" }
+      }
+    },
+    "AdapterByeFrame": {
+      "properties": {
+        "type": { "const": "adapter.bye" },
+        "payload": { "$ref": "#/$defs/AdapterByePayload" }
+      }
+    },
+    "AdapterHeartbeatFrame": {
+      "properties": {
+        "type": { "const": "adapter.heartbeat" },
+        "payload": { "$ref": "#/$defs/AdapterHeartbeatPayload" }
+      }
+    },
+    "AdapterSyncStartFrame": {
+      "properties": {
+        "type": { "const": "adapter.sync_start" },
+        "payload": { "$ref": "#/$defs/AdapterSyncStartPayload" }
+      }
+    },
+    "AdapterSyncEndFrame": {
+      "properties": {
+        "type": { "const": "adapter.sync_end" },
+        "payload": { "$ref": "#/$defs/AdapterSyncEndPayload" }
+      }
+    }
+  }
+}

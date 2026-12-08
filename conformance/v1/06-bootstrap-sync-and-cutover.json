@@ -1,0 +1,457 @@
+{
+  "suite_id": "v1-06-bootstrap-sync-and-cutover",
+  "protocol_version": "1.0",
+  "kind": "reducer_scenario",
+  "description": "Verifies passive-push bootstrap Sync Batch full reconciliation scoped to adapter_id & pre-sync_start cutoff, adapter_epoch seq reset, all four Cutover rules (timestamp anchor, metadata backfill on rejected snapshot, pending_blockers presence vs omission, no classifier on bootstrap), sync_end early flush, and confidence/blind_spots convergence.",
+  "cases": [
+    {
+      "id": "sync-batch-full-reconciliation-and-adapter-epoch-reset",
+      "description": "Watcher restarts with new adapter_epoch (seq resets to 1), runs scope=full Sync Batch: missing pre-sync instance from same adapter_id goes straight to stale (process_lost), while instance from other adapter_id and mid-sync arrival remain untouched.",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T15:00:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "w1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "adapter.hello",
+            "event_id": "sb-h1",
+            "occurred_at": "2026-12-08T15:00:00.000Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "seq": 1,
+            "payload": { "connection_mode": "persistent", "adapter_epoch": "ep-1" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "w1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "state.snapshot",
+            "event_id": "sb-s1",
+            "occurred_at": "2026-12-08T15:00:01.000Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "instance_id": "codex:gone-while-offline",
+            "seq": 2,
+            "payload": { "primary_state": "working", "reason": "running", "lifecycle": "alive" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "w1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "state.snapshot",
+            "event_id": "sb-s2",
+            "occurred_at": "2026-12-08T15:00:01.500Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "instance_id": "codex:still-alive",
+            "seq": 3,
+            "payload": { "primary_state": "working", "reason": "running", "lifecycle": "alive" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "other-hook",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.started",
+            "event_id": "other-1",
+            "occurred_at": "2026-12-08T15:00:02.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:unrelated",
+            "payload": {}
+          }
+        },
+        { "op": "connection_eof", "connection_id": "w1" },
+        { "op": "clock_advance", "ms": 2000 },
+        {
+          "op": "frame",
+          "connection_id": "w2",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "adapter.hello",
+            "event_id": "sb-h2",
+            "occurred_at": "2026-12-08T15:00:04.000Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "seq": 1,
+            "payload": { "connection_mode": "persistent", "adapter_epoch": "ep-2" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "w2",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "adapter.sync_start",
+            "event_id": "sb-start",
+            "occurred_at": "2026-12-08T15:00:04.100Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "seq": 2,
+            "payload": { "sync_id": "sync-1", "reason": "reconnect", "scope": "full" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "w2",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "state.snapshot",
+            "event_id": "sb-replay-alive",
+            "occurred_at": "2026-12-08T15:00:04.200Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "instance_id": "codex:still-alive",
+            "seq": 3,
+            "payload": {
+              "primary_state": "finished",
+              "reason": "turn_completed",
+              "lifecycle": "alive",
+              "sync_id": "sync-1"
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "w2",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "adapter.sync_end",
+            "event_id": "sb-end",
+            "occurred_at": "2026-12-08T15:00:04.300Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "seq": 4,
+            "payload": { "sync_id": "sync-1", "reason": "reconnect", "scope": "full", "snapshot_count": 1 }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "codex:gone-while-offline": {
+                "primary_state": "stale",
+                "reason": "process_lost",
+                "lifecycle": "alive"
+              },
+              "codex:still-alive": {
+                "primary_state": "finished",
+                "reason": "turn_completed",
+                "lifecycle": "alive"
+              },
+              "claude:unrelated": {
+                "primary_state": "working",
+                "reason": "running",
+                "lifecycle": "alive"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "cutover-rejected-snapshot-metadata-backfill-and-blocker-omission",
+      "description": "Late bootstrap snapshot rejected on state due to older occurred_at still backfills missing topology, ProcessFingerprint, and metadata; omitting pending_blockers preserves real-time blockers; bootstrap never triggers classifier.",
+      "steps": [
+        { "op": "config", "classifier_enabled": true, "initial_now": "2026-12-08T15:10:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "live-hook",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "hitl.requested",
+            "event_id": "co-live-1",
+            "occurred_at": "2026-12-08T15:10:00.500Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:sub-live",
+            "payload": {
+              "blocker_id": "perm-live-1",
+              "kind": "permission_approval",
+              "tool_name": "Bash"
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "boot-scan",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "state.snapshot",
+            "event_id": "co-boot-late",
+            "occurred_at": "2026-12-08T15:09:59.800Z",
+            "adapter_id": "claude-bootstrap",
+            "harness": "claude",
+            "source_kind": "file_watcher",
+            "instance_id": "claude:sub-live",
+            "payload": {
+              "primary_state": "working",
+              "reason": "running",
+              "lifecycle": "alive",
+              "confidence": "inferred",
+              "blind_spots": ["approval_state"],
+              "process": { "pid": 6120, "started_at": "2026-12-08T15:05:00.000Z", "shared": false },
+              "topology": {
+                "parent_instance_id": "claude:root-boot",
+                "link_confidence": "explicit"
+              },
+              "metadata": { "cwd": "/repo/monorepo", "model": "claude-opus" }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "boot-scan",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "state.snapshot",
+            "event_id": "co-boot-root",
+            "occurred_at": "2026-12-08T15:09:59.900Z",
+            "adapter_id": "claude-bootstrap",
+            "harness": "claude",
+            "source_kind": "file_watcher",
+            "instance_id": "claude:root-boot",
+            "payload": {
+              "primary_state": "finished",
+              "reason": "turn_completed",
+              "lifecycle": "alive",
+              "confidence": "authoritative"
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "claude:sub-live": {
+                "primary_state": "waiting_input",
+                "reason": "permission_approval",
+                "pending_blockers": [
+                  { "blocker_id": "perm-live-1", "kind": "permission_approval", "tool_name": "Bash" }
+                ],
+                "parent_instance_id": "claude:root-boot",
+                "session_id": "claude:root-boot",
+                "process": { "pid": 6120, "started_at": "2026-12-08T15:05:00.000Z", "shared": false },
+                "metadata": { "cwd": "/repo/monorepo", "model": "claude-opus" },
+                "confidence": "authoritative"
+              },
+              "claude:root-boot": {
+                "primary_state": "finished",
+                "reason": "turn_completed",
+                "lifecycle": "alive"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "inferred-confidence-and-temporary-blind-spot-convergence",
+      "description": "Bootstrap inferred snapshot carries temporary approval_state blind spot; subsequent live Semantic Event converges confidence to authoritative and clears temporary snapshot blind spot.",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T15:20:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "boot",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "state.snapshot",
+            "event_id": "cf-1",
+            "occurred_at": "2026-12-08T15:20:00.000Z",
+            "adapter_id": "codex-sqlite-bootstrap",
+            "harness": "codex",
+            "source_kind": "file_watcher",
+            "instance_id": "codex:t-inferred",
+            "payload": {
+              "primary_state": "working",
+              "reason": "running",
+              "lifecycle": "alive",
+              "confidence": "inferred",
+              "blind_spots": ["approval_state"]
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "codex:t-inferred": {
+                "primary_state": "working",
+                "confidence": "inferred",
+                "blind_spots": ["approval_state"]
+              }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "live-daemon",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.ended",
+            "event_id": "cf-2",
+            "occurred_at": "2026-12-08T15:20:05.000Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "instance_id": "codex:t-inferred",
+            "payload": {}
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "codex:t-inferred": {
+                "primary_state": "finished",
+                "reason": "turn_completed",
+                "confidence": "authoritative",
+                "blind_spots": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "sync-end-early-flush-explicit-empty-blockers-and-aborted-sync-safety",
+      "description": "adapter.sync_end flushes the 500ms merge buffer immediately; explicit pending_blockers=[] clears stale blockers; an aborted scope=full sync (EOF before sync_end) MUST NOT evict prior instances.",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T15:30:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "boot-conn",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "adapter.hello",
+            "event_id": "fl-h1",
+            "occurred_at": "2026-12-08T15:30:00.000Z",
+            "adapter_id": "claude-watcher",
+            "harness": "claude",
+            "source_kind": "file_watcher",
+            "seq": 1,
+            "payload": { "connection_mode": "persistent", "adapter_epoch": "ep-fl-1" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "boot-conn",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "adapter.sync_start",
+            "event_id": "fl-s1",
+            "occurred_at": "2026-12-08T15:30:00.050Z",
+            "adapter_id": "claude-watcher",
+            "harness": "claude",
+            "source_kind": "file_watcher",
+            "seq": 2,
+            "payload": { "sync_id": "sync-fl-1", "reason": "bootstrap", "scope": "full" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "boot-conn",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "state.snapshot",
+            "event_id": "fl-sub",
+            "occurred_at": "2026-12-08T15:30:00.060Z",
+            "adapter_id": "claude-watcher",
+            "harness": "claude",
+            "source_kind": "file_watcher",
+            "instance_id": "claude:sub-orphan-boot",
+            "seq": 3,
+            "payload": {
+              "primary_state": "working",
+              "reason": "running",
+              "lifecycle": "alive",
+              "sync_id": "sync-fl-1",
+              "pending_blockers": [],
+              "topology": {
+                "parent_instance_id": "claude:missing-parent",
+                "role": "subagent",
+                "link_confidence": "explicit"
+              }
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "session_count": 0
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "boot-conn",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "adapter.sync_end",
+            "event_id": "fl-e1",
+            "occurred_at": "2026-12-08T15:30:00.080Z",
+            "adapter_id": "claude-watcher",
+            "harness": "claude",
+            "source_kind": "file_watcher",
+            "seq": 4,
+            "payload": { "sync_id": "sync-fl-1", "reason": "bootstrap", "scope": "full", "snapshot_count": 1 }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "session_count": 1,
+            "instances": {
+              "claude:sub-orphan-boot": {
+                "primary_state": "working",
+                "pending_blockers": []
+              }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "boot-conn",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "adapter.sync_start",
+            "event_id": "fl-s2-aborted",
+            "occurred_at": "2026-12-08T15:30:05.000Z",
+            "adapter_id": "claude-watcher",
+            "harness": "claude",
+            "source_kind": "file_watcher",
+            "seq": 5,
+            "payload": { "sync_id": "sync-fl-2", "reason": "resync", "scope": "full" }
+          }
+        },
+        { "op": "connection_eof", "connection_id": "boot-conn" },
+        { "op": "clock_advance", "ms": 2000 },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "claude:sub-orphan-boot": {
+                "primary_state": "working",
+                "reason": "running"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

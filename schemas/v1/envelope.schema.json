@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-monitor.dev/schemas/v1/envelope.schema.json",
+  "title": "Agent Monitor v1 Protocol Envelope",
+  "description": "Fixed top-level Protocol Envelope definitions and scope separation (ConnectionEnvelope vs InstanceEnvelope). Uses Tolerant Reader rules (unknown properties allowed).",
+  "$defs": {
+    "EnvelopeBase": {
+      "type": "object",
+      "required": [
+        "protocol_version",
+        "type",
+        "event_id",
+        "occurred_at",
+        "adapter_id",
+        "harness",
+        "source_kind",
+        "payload"
+      ],
+      "properties": {
+        "protocol_version": {
+          "$ref": "common.schema.json#/$defs/ProtocolVersion"
+        },
+        "type": {
+          "$ref": "common.schema.json#/$defs/MessageType"
+        },
+        "event_id": {
+          "$ref": "common.schema.json#/$defs/EventId"
+        },
+        "occurred_at": {
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "adapter_id": {
+          "$ref": "common.schema.json#/$defs/AdapterId"
+        },
+        "harness": {
+          "$ref": "common.schema.json#/$defs/Harness"
+        },
+        "source_kind": {
+          "$ref": "common.schema.json#/$defs/SourceKind"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Strictly monotonic sequence number per (adapter_id, adapter_epoch) for Persistent Adapters."
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "True when any text or list field in this frame was truncated to stay within budgets."
+        },
+        "ext": {
+          "$ref": "common.schema.json#/$defs/ExtensionMap"
+        },
+        "payload": {
+          "type": "object"
+        }
+      }
+    },
+    "ConnectionEnvelope": {
+      "allOf": [
+        { "$ref": "#/$defs/EnvelopeBase" },
+        {
+          "properties": {
+            "type": {
+              "pattern": "^adapter\\.[a-z][a-z0-9_]*$"
+            }
+          },
+          "not": {
+            "required": ["instance_id"]
+          }
+        }
+      ],
+      "description": "Connection-scoped envelope: type MUST be in adapter.* namespace and instance_id MUST be absent."
+    },
+    "InstanceEnvelope": {
+      "allOf": [
+        { "$ref": "#/$defs/EnvelopeBase" },
+        {
+          "required": ["instance_id"],
+          "properties": {
+            "instance_id": {
+              "$ref": "common.schema.json#/$defs/InstanceId"
+            }
+          },
+          "not": {
+            "required": ["type"],
+            "properties": {
+              "type": {
+                "pattern": "^adapter\\."
+              }
+            }
+          }
+        }
+      ],
+      "description": "Instance-scoped envelope: instance_id MUST be present and type MUST NOT be in adapter.* namespace."
+    }
+  }
+}

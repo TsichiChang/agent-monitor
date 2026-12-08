@@ -1,0 +1,258 @@
+{
+  "suite_id": "v1-01-wire-envelope-validation",
+  "protocol_version": "1.0",
+  "kind": "wire_validation",
+  "description": "Validates Protocol Envelope structure, ConnectionFrame vs InstanceFrame scope enforcement, Tolerant Reader forward compatibility, and rejection of malformed or deprecated wire frames.",
+  "cases": [
+    {
+      "id": "valid-connection-adapter-hello",
+      "description": "Valid persistent adapter.hello frame without instance_id.",
+      "expect_valid": true,
+      "expected_action": "accept",
+      "frame": {
+        "protocol_version": "1.0",
+        "type": "adapter.hello",
+        "event_id": "evt-hello-001",
+        "occurred_at": "2026-12-08T10:00:00.000Z",
+        "adapter_id": "codex-daemon-watcher",
+        "harness": "codex",
+        "source_kind": "daemon",
+        "seq": 1,
+        "payload": {
+          "connection_mode": "persistent",
+          "adapter_epoch": "epoch-20261208-01",
+          "adapter_version": "0.1.0",
+          "pid": 4100,
+          "default_blind_spots": []
+        }
+      }
+    },
+    {
+      "id": "invalid-connection-frame-with-instance-id",
+      "description": "Connection-level adapter.heartbeat MUST NOT include top-level instance_id.",
+      "expect_valid": false,
+      "expected_action": "drop_single_line",
+      "frame": {
+        "protocol_version": "1.0",
+        "type": "adapter.heartbeat",
+        "event_id": "evt-hb-bad-001",
+        "occurred_at": "2026-12-08T10:00:10.000Z",
+        "adapter_id": "codex-daemon-watcher",
+        "harness": "codex",
+        "source_kind": "daemon",
+        "instance_id": "codex:thr_1",
+        "seq": 2,
+        "payload": {
+          "interval_ms": 10000,
+          "active_instance_count": 1
+        }
+      }
+    },
+    {
+      "id": "invalid-instance-frame-missing-instance-id",
+      "description": "Instance-level Semantic Event MUST include top-level instance_id.",
+      "expect_valid": false,
+      "expected_action": "drop_single_line",
+      "frame": {
+        "protocol_version": "1.0",
+        "type": "turn.started",
+        "event_id": "evt-turn-bad-001",
+        "occurred_at": "2026-12-08T10:00:01.000Z",
+        "adapter_id": "claude-hook",
+        "harness": "claude",
+        "source_kind": "hook",
+        "payload": {}
+      }
+    },
+    {
+      "id": "invalid-deprecated-instance-heartbeat",
+      "description": "Removed draft type instance.heartbeat MUST be rejected as an unsupported type.",
+      "expect_valid": false,
+      "expected_action": "drop_single_line",
+      "frame": {
+        "protocol_version": "1.0",
+        "type": "instance.heartbeat",
+        "event_id": "evt-old-hb-001",
+        "occurred_at": "2026-12-08T10:00:05.000Z",
+        "adapter_id": "pi-ext",
+        "harness": "pi",
+        "source_kind": "extension",
+        "instance_id": "pi:5100:sess-1",
+        "payload": {}
+      }
+    },
+    {
+      "id": "invalid-deprecated-input-requested",
+      "description": "Old draft name input.requested was replaced by hitl.requested and MUST be rejected.",
+      "expect_valid": false,
+      "expected_action": "drop_single_line",
+      "frame": {
+        "protocol_version": "1.0",
+        "type": "input.requested",
+        "event_id": "evt-old-hitl-001",
+        "occurred_at": "2026-12-08T10:00:05.000Z",
+        "adapter_id": "claude-hook",
+        "harness": "claude",
+        "source_kind": "hook",
+        "instance_id": "claude:sess-1",
+        "payload": {
+          "kind": "permission_approval"
+        }
+      }
+    },
+    {
+      "id": "valid-hitl-requested-and-truncated-flag",
+      "description": "Valid hitl.requested frame with stable blocker_id, ProcessFingerprint, and truncated: true.",
+      "expect_valid": true,
+      "expected_action": "accept",
+      "frame": {
+        "protocol_version": "1.0",
+        "type": "hitl.requested",
+        "event_id": "evt-hitl-001",
+        "occurred_at": "2026-12-08T10:00:06.250Z",
+        "adapter_id": "claude-hook",
+        "harness": "claude",
+        "source_kind": "hook",
+        "instance_id": "claude:sess-1",
+        "truncated": true,
+        "payload": {
+          "blocker_id": "claude-perm:sess-1:bash-42",
+          "kind": "permission_approval",
+          "tool_name": "Bash",
+          "summary": "Run deployment script with [REDACTED] token…",
+          "process": {
+            "pid": 8201,
+            "started_at": "2026-12-08T09:58:12.000Z",
+            "shared": false
+          }
+        }
+      }
+    },
+    {
+      "id": "valid-background-wait-started",
+      "description": "Valid background_wait.started frame carrying finite awaited non-agent background tasks.",
+      "expect_valid": true,
+      "expected_action": "accept",
+      "frame": {
+        "protocol_version": "1.0",
+        "type": "background_wait.started",
+        "event_id": "evt-bg-001",
+        "occurred_at": "2026-12-08T10:00:08.000Z",
+        "adapter_id": "claude-hook",
+        "harness": "claude",
+        "source_kind": "hook",
+        "instance_id": "claude:sess-1",
+        "payload": {
+          "background_task_count": 1,
+          "background_tasks": [
+            {
+              "id": "bg-cargo-test-1",
+              "label": "cargo test --workspace",
+              "started_at": "2026-12-08T10:00:07.500Z"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "valid-tolerant-reader-extra-fields-and-future-reason",
+      "description": "Tolerant Reader: unknown additive fields in envelope/payload and unknown snake_case StateReason MUST pass wire validation (Reducer normalizes unknown reason to \"unknown\").",
+      "expect_valid": true,
+      "expected_action": "accept",
+      "frame": {
+        "protocol_version": "1.1",
+        "type": "state.snapshot",
+        "event_id": "evt-tr-001",
+        "occurred_at": "2026-12-08T10:00:09.000Z",
+        "adapter_id": "future-adapter",
+        "harness": "custom-agent",
+        "source_kind": "daemon",
+        "instance_id": "custom:inst-1",
+        "future_envelope_hint": "ignored-by-v1",
+        "ext": {
+          "debug_trace": "abc"
+        },
+        "payload": {
+          "primary_state": "working",
+          "reason": "quantum_planning",
+          "lifecycle": "alive",
+          "future_payload_field": 123
+        }
+      }
+    },
+    {
+      "id": "invalid-unknown-future-type-dropped-single-line",
+      "description": "Unknown message type MUST fail v1.0 frame schema and be dropped as a single line without closing persistent connections.",
+      "expect_valid": false,
+      "expected_action": "drop_single_line",
+      "frame": {
+        "protocol_version": "1.1",
+        "type": "checkpoint.saved",
+        "event_id": "evt-unknown-type-001",
+        "occurred_at": "2026-12-08T10:00:10.000Z",
+        "adapter_id": "pi-ext",
+        "harness": "pi",
+        "source_kind": "extension",
+        "instance_id": "pi:5100:sess-1",
+        "payload": {}
+      }
+    },
+    {
+      "id": "invalid-snapshot-working-with-ended-lifecycle",
+      "description": "state.snapshot with lifecycle=\"ended\" MUST only allow primary_state \"finished\" or \"error\".",
+      "expect_valid": false,
+      "expected_action": "drop_single_line",
+      "frame": {
+        "protocol_version": "1.0",
+        "type": "state.snapshot",
+        "event_id": "evt-bad-snap-001",
+        "occurred_at": "2026-12-08T10:00:11.000Z",
+        "adapter_id": "agy-watcher",
+        "harness": "agy",
+        "source_kind": "file_watcher",
+        "instance_id": "agy:conv-1",
+        "payload": {
+          "primary_state": "working",
+          "reason": "running",
+          "lifecycle": "ended"
+        }
+      }
+    },
+    {
+      "id": "invalid-topology-linked-without-relation",
+      "description": "topology.linked MUST carry link_confidence and at least one topology relation field.",
+      "expect_valid": false,
+      "expected_action": "drop_single_line",
+      "frame": {
+        "protocol_version": "1.0",
+        "type": "topology.linked",
+        "event_id": "evt-bad-topo-001",
+        "occurred_at": "2026-12-08T10:00:12.000Z",
+        "adapter_id": "claude-watcher",
+        "harness": "claude",
+        "source_kind": "file_watcher",
+        "instance_id": "claude:sub-1",
+        "payload": {
+          "link_confidence": "explicit"
+        }
+      }
+    },
+    {
+      "id": "invalid-non-utc-timestamp",
+      "description": "occurred_at MUST be RFC 3339 UTC with Z suffix.",
+      "expect_valid": false,
+      "expected_action": "drop_single_line",
+      "frame": {
+        "protocol_version": "1.0",
+        "type": "turn.started",
+        "event_id": "evt-bad-ts-001",
+        "occurred_at": "2026-12-08T18:00:12+08:00",
+        "adapter_id": "claude-hook",
+        "harness": "claude",
+        "source_kind": "hook",
+        "instance_id": "claude:sess-1",
+        "payload": {}
+      }
+    }
+  ]
+}

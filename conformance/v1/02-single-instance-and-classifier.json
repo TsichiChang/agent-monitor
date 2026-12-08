@@ -1,0 +1,530 @@
+{
+  "suite_id": "v1-02-single-instance-and-classifier",
+  "protocol_version": "1.0",
+  "kind": "reducer_scenario",
+  "description": "Verifies single Agent Instance lifecycle, permissive transitions, synchronous Turn-End Classifier with turn_generation preemption and fallback, named vs anonymous Pending Blocker protection, working (waiting_background) guardrails, and finished re-entry.",
+  "cases": [
+    {
+      "id": "classifier-awaiting-reply-and-reentry",
+      "description": "turn.ended enters working (classifying), classifier resolves to waiting_input (awaiting_reply), then user starts next turn and finishes cleanly.",
+      "steps": [
+        { "op": "config", "classifier_enabled": true, "initial_now": "2026-12-08T10:00:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "instance.started",
+            "event_id": "e1",
+            "occurred_at": "2026-12-08T10:00:00.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:s1",
+            "payload": {
+              "metadata": { "cwd": "/repo/app", "model": "claude-sonnet" }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.started",
+            "event_id": "e2",
+            "occurred_at": "2026-12-08T10:00:01.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:s1",
+            "payload": { "turn_id": "t1" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.ended",
+            "event_id": "e3",
+            "occurred_at": "2026-12-08T10:00:10.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:s1",
+            "payload": {
+              "turn_id": "t1",
+              "last_assistant_excerpt": "Should I run the database migration against staging now?"
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "claude:s1": {
+                "primary_state": "working",
+                "reason": "classifying",
+                "lifecycle": "alive",
+                "turn_generation": 2
+              }
+            }
+          }
+        },
+        {
+          "op": "classifier_result",
+          "instance_id": "claude:s1",
+          "turn_generation": 2,
+          "outcome": "waiting_input"
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "claude:s1": {
+                "primary_state": "waiting_input",
+                "reason": "awaiting_reply",
+                "lifecycle": "alive",
+                "pending_blockers": []
+              }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.started",
+            "event_id": "e4",
+            "occurred_at": "2026-12-08T10:00:25.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:s1",
+            "payload": { "turn_id": "t2" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.ended",
+            "event_id": "e5",
+            "occurred_at": "2026-12-08T10:00:35.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:s1",
+            "payload": {
+              "turn_id": "t2",
+              "last_assistant_excerpt": "Migration complete and all checks passed.",
+              "skip_classifier": true
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "read_model": {
+              "schema_version": "1.0",
+              "captured_at": "2026-12-08T10:00:35.000Z",
+              "sessions": [
+                {
+                  "session_id": "claude:s1",
+                  "harness": "claude",
+                  "root_instance_id": "claude:s1",
+                  "group_id": null,
+                  "aggregated_state": "finished",
+                  "root_state": "finished",
+                  "root_reason": "turn_completed",
+                  "has_degraded_nodes": false,
+                  "counts_by_state": {
+                    "idle": 0,
+                    "working": 0,
+                    "waiting_input": 0,
+                    "finished": 1,
+                    "error": 0,
+                    "stale": 0
+                  },
+                  "attention_instances": [],
+                  "archived": false,
+                  "updated_at": "2026-12-08T10:00:35.000Z",
+                  "eviction_scheduled_at": null,
+                  "instances": [
+                    {
+                      "instance_id": "claude:s1",
+                      "session_id": "claude:s1",
+                      "harness": "claude",
+                      "primary_state": "finished",
+                      "reason": "turn_completed",
+                      "lifecycle": "alive",
+                      "state_since": "2026-12-08T10:00:35.000Z",
+                      "last_seen_at": "2026-12-08T10:00:35.000Z",
+                      "turn_generation": 3,
+                      "pending_blockers": [],
+                      "background_task_count": 0,
+                      "background_tasks": [],
+                      "confidence": "authoritative",
+                      "blind_spots": [],
+                      "participation": "participant",
+                      "parent_instance_id": null,
+                      "group_id": null,
+                      "parent_lost": false,
+                      "process": null,
+                      "metadata": { "cwd": "/repo/app", "model": "claude-sonnet" }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "classifier-preemption-and-timeout-fallback",
+      "description": "A new turn.started preempts working (classifying) and discards stale classifier output; a later classifier timeout degrades cleanly to finished (turn_completed).",
+      "steps": [
+        { "op": "config", "classifier_enabled": true, "initial_now": "2026-12-08T10:01:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.started",
+            "event_id": "p1",
+            "occurred_at": "2026-12-08T10:01:00.000Z",
+            "adapter_id": "pi-ext",
+            "harness": "pi",
+            "source_kind": "extension",
+            "instance_id": "pi:100:s1",
+            "payload": {}
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.ended",
+            "event_id": "p2",
+            "occurred_at": "2026-12-08T10:01:05.000Z",
+            "adapter_id": "pi-ext",
+            "harness": "pi",
+            "source_kind": "extension",
+            "instance_id": "pi:100:s1",
+            "payload": { "last_assistant_excerpt": "Want me to also refactor tests?" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.started",
+            "event_id": "p3",
+            "occurred_at": "2026-12-08T10:01:06.000Z",
+            "adapter_id": "pi-ext",
+            "harness": "pi",
+            "source_kind": "extension",
+            "instance_id": "pi:100:s1",
+            "payload": {}
+          }
+        },
+        {
+          "op": "classifier_result",
+          "instance_id": "pi:100:s1",
+          "turn_generation": 2,
+          "outcome": "waiting_input"
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "pi:100:s1": {
+                "primary_state": "working",
+                "reason": "running",
+                "lifecycle": "alive",
+                "turn_generation": 3
+              }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.ended",
+            "event_id": "p4",
+            "occurred_at": "2026-12-08T10:01:12.000Z",
+            "adapter_id": "pi-ext",
+            "harness": "pi",
+            "source_kind": "extension",
+            "instance_id": "pi:100:s1",
+            "payload": { "last_assistant_excerpt": "Done." }
+          }
+        },
+        {
+          "op": "classifier_result",
+          "instance_id": "pi:100:s1",
+          "turn_generation": 4,
+          "outcome": "timeout"
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "pi:100:s1": {
+                "primary_state": "finished",
+                "reason": "turn_completed",
+                "lifecycle": "alive"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "permissive-transition-and-named-blocker-protection",
+      "description": "Receiving hitl.requested without prior instance.started/turn.started succeeds with skipped_intermediate=true; parallel turn.activity MUST NOT clear a named Pending Blocker.",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T10:02:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "hitl.requested",
+            "event_id": "b1",
+            "occurred_at": "2026-12-08T10:02:00.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:s2",
+            "payload": {
+              "blocker_id": "perm-write-1",
+              "kind": "permission_approval",
+              "tool_name": "Edit",
+              "summary": "Edit src/main.rs"
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.activity",
+            "event_id": "b2",
+            "occurred_at": "2026-12-08T10:02:01.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:s2",
+            "payload": {
+              "tool_name": "Read",
+              "activity_summary": "Reading Cargo.toml in parallel"
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "claude:s2": {
+                "primary_state": "waiting_input",
+                "reason": "permission_approval",
+                "pending_blockers": [
+                  {
+                    "blocker_id": "perm-write-1",
+                    "kind": "permission_approval",
+                    "tool_name": "Edit",
+                    "summary": "Edit src/main.rs"
+                  }
+                ],
+                "diagnostics": {
+                  "skipped_intermediate": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "hitl.resolved",
+            "event_id": "b3",
+            "occurred_at": "2026-12-08T10:02:05.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:s2",
+            "payload": {
+              "blocker_id": "perm-write-1",
+              "resolution": "approved"
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "claude:s2": {
+                "primary_state": "working",
+                "reason": "running",
+                "pending_blockers": []
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "background-wait-error-breakthrough-and-finished-reentry",
+      "description": "error.occurred penetrates working (waiting_background); subsequent background_wait.started does NOT overwrite error; finished (exited) can re-enter working on explicit turn.started.",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T10:03:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "background_wait.started",
+            "event_id": "bg1",
+            "occurred_at": "2026-12-08T10:03:00.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:s3",
+            "payload": {
+              "background_task_count": 1,
+              "background_tasks": [
+                {
+                  "id": "task-build",
+                  "label": "npm run build",
+                  "started_at": "2026-12-08T10:02:59.000Z"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "error.occurred",
+            "event_id": "bg2",
+            "occurred_at": "2026-12-08T10:03:05.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:s3",
+            "payload": {
+              "kind": "api_error",
+              "fatal": false,
+              "error_code": "overloaded"
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "background_wait.started",
+            "event_id": "bg3",
+            "occurred_at": "2026-12-08T10:03:06.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:s3",
+            "payload": {
+              "background_task_count": 1,
+              "background_tasks": [
+                {
+                  "id": "task-build",
+                  "label": "npm run build",
+                  "started_at": "2026-12-08T10:02:59.000Z"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "claude:s3": {
+                "primary_state": "error",
+                "reason": "api_error",
+                "lifecycle": "alive"
+              }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "instance.ended",
+            "event_id": "bg4",
+            "occurred_at": "2026-12-08T10:03:10.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:s3",
+            "payload": { "reason": "exited", "exit_code": 0 }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "claude:s3": {
+                "primary_state": "finished",
+                "reason": "exited",
+                "lifecycle": "ended",
+                "background_task_count": 0
+              }
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.started",
+            "event_id": "bg5",
+            "occurred_at": "2026-12-08T10:04:00.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:s3",
+            "payload": { "turn_id": "resumed-1" }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "claude:s3": {
+                "primary_state": "working",
+                "reason": "running",
+                "lifecycle": "alive"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

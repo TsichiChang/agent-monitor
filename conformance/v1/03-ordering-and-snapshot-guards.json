@@ -1,0 +1,338 @@
+{
+  "suite_id": "v1-03-ordering-and-snapshot-guards",
+  "protocol_version": "1.0",
+  "kind": "reducer_scenario",
+  "description": "Verifies (adapter_id, event_id) deduplication, per-epoch monotonic seq, 50ms concurrency window authority/phase arbitration, and all four State Snapshot protection rules.",
+  "cases": [
+    {
+      "id": "dedup-seq-and-50ms-authority-tiebreak",
+      "description": "Duplicate event_id is ignored; lower seq in same epoch is dropped; within 50ms window daemon beats hook regardless of arrival order.",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T10:10:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "daemon-conn",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "adapter.hello",
+            "event_id": "d-hello",
+            "occurred_at": "2026-12-08T10:10:00.000Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "seq": 1,
+            "payload": { "connection_mode": "persistent", "adapter_epoch": "ep-1" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "daemon-conn",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "hitl.requested",
+            "event_id": "d-evt-2",
+            "occurred_at": "2026-12-08T10:10:02.000Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "instance_id": "codex:t1",
+            "seq": 3,
+            "payload": { "blocker_id": "call-9", "kind": "permission_approval" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "daemon-conn",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.started",
+            "event_id": "d-evt-late-seq",
+            "occurred_at": "2026-12-08T10:10:03.000Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "instance_id": "codex:t1",
+            "seq": 2,
+            "payload": {}
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "hook-conn",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.activity",
+            "event_id": "h-evt-1",
+            "occurred_at": "2026-12-08T10:10:02.030Z",
+            "adapter_id": "codex-hook",
+            "harness": "codex",
+            "source_kind": "hook",
+            "instance_id": "codex:t1",
+            "payload": { "activity_summary": "hook arrived 30ms later within 50ms window" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "daemon-conn",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "hitl.requested",
+            "event_id": "d-evt-2",
+            "occurred_at": "2026-12-08T10:10:02.000Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "instance_id": "codex:t1",
+            "seq": 3,
+            "payload": { "blocker_id": "call-9", "kind": "permission_approval" }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "codex:t1": {
+                "primary_state": "waiting_input",
+                "reason": "permission_approval",
+                "pending_blockers": [
+                  { "blocker_id": "call-9", "kind": "permission_approval" }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "snapshot-guard-1-coarse-idle-does-not-clobber-finished-or-awaiting-reply",
+      "description": "Rule 1: A coarse poller/hook state.snapshot(idle) MUST NOT overwrite same-turn finished (turn_completed) or waiting_input (awaiting_reply).",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T10:11:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.started",
+            "event_id": "g1-1",
+            "occurred_at": "2026-12-08T10:11:00.000Z",
+            "adapter_id": "agy-hook",
+            "harness": "agy",
+            "source_kind": "hook",
+            "instance_id": "agy:c1",
+            "payload": {}
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "turn.ended",
+            "event_id": "g1-2",
+            "occurred_at": "2026-12-08T10:11:05.000Z",
+            "adapter_id": "agy-hook",
+            "harness": "agy",
+            "source_kind": "hook",
+            "instance_id": "agy:c1",
+            "payload": {}
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c2",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "state.snapshot",
+            "event_id": "g1-3",
+            "occurred_at": "2026-12-08T10:11:06.000Z",
+            "adapter_id": "agy-statusline",
+            "harness": "agy",
+            "source_kind": "poller",
+            "instance_id": "agy:c1",
+            "payload": {
+              "primary_state": "idle",
+              "reason": "unknown",
+              "lifecycle": "alive"
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "agy:c1": {
+                "primary_state": "finished",
+                "reason": "turn_completed",
+                "lifecycle": "alive"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "snapshot-guard-2-idle-snapshot-never-washes-error-alive",
+      "description": "Rule 2: Any state.snapshot(idle) (even from high authority, e.g., agy swarm status reporting waiting on quota_exhausted) MUST NOT clear error (alive).",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T10:12:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "error.occurred",
+            "event_id": "g2-1",
+            "occurred_at": "2026-12-08T10:12:00.000Z",
+            "adapter_id": "agy-acp",
+            "harness": "agy",
+            "source_kind": "acp",
+            "instance_id": "agy:swarm-worker-1",
+            "payload": {
+              "kind": "quota_exhausted",
+              "fatal": false,
+              "error_code": "RESOURCE_EXHAUSTED"
+            }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "state.snapshot",
+            "event_id": "g2-2",
+            "occurred_at": "2026-12-08T10:12:02.000Z",
+            "adapter_id": "agy-acp",
+            "harness": "agy",
+            "source_kind": "acp",
+            "instance_id": "agy:swarm-worker-1",
+            "payload": {
+              "primary_state": "idle",
+              "reason": "waiting_peer",
+              "lifecycle": "alive"
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "agy:swarm-worker-1": {
+                "primary_state": "error",
+                "reason": "quota_exhausted",
+                "lifecycle": "alive"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "snapshot-guard-3-no-reason-downgrade-within-same-primary-state",
+      "description": "Rule 3: Coarse snapshot with reason=\"unknown\" MUST NOT downgrade refined working (retrying) to working (unknown).",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T10:13:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "retry.started",
+            "event_id": "g3-1",
+            "occurred_at": "2026-12-08T10:13:00.000Z",
+            "adapter_id": "codex-daemon",
+            "harness": "codex",
+            "source_kind": "daemon",
+            "instance_id": "codex:t2",
+            "payload": { "attempt": 2, "error_code": "429" }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c2",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "state.snapshot",
+            "event_id": "g3-2",
+            "occurred_at": "2026-12-08T10:13:01.000Z",
+            "adapter_id": "codex-poller",
+            "harness": "codex",
+            "source_kind": "poller",
+            "instance_id": "codex:t2",
+            "payload": {
+              "primary_state": "working",
+              "reason": "unknown",
+              "lifecycle": "alive"
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "codex:t2": {
+                "primary_state": "working",
+                "reason": "retrying",
+                "lifecycle": "alive"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "snapshot-guard-4-low-authority-idle-cannot-resurrect-ended",
+      "description": "Rule 4: file_watcher/poller residual disk file reporting state.snapshot(idle) MUST NOT resurrect an ended instance.",
+      "steps": [
+        { "op": "config", "classifier_enabled": false, "initial_now": "2026-12-08T10:14:00.000Z" },
+        {
+          "op": "frame",
+          "connection_id": "c1",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "instance.ended",
+            "event_id": "g4-1",
+            "occurred_at": "2026-12-08T10:14:00.000Z",
+            "adapter_id": "claude-hook",
+            "harness": "claude",
+            "source_kind": "hook",
+            "instance_id": "claude:s-ended",
+            "payload": { "reason": "exited", "exit_code": 0 }
+          }
+        },
+        {
+          "op": "frame",
+          "connection_id": "c2",
+          "frame": {
+            "protocol_version": "1.0",
+            "type": "state.snapshot",
+            "event_id": "g4-2",
+            "occurred_at": "2026-12-08T10:14:05.000Z",
+            "adapter_id": "claude-fs-watcher",
+            "harness": "claude",
+            "source_kind": "file_watcher",
+            "instance_id": "claude:s-ended",
+            "payload": {
+              "primary_state": "idle",
+              "reason": "unknown",
+              "lifecycle": "alive"
+            }
+          }
+        },
+        {
+          "op": "assert",
+          "expect": {
+            "instances": {
+              "claude:s-ended": {
+                "primary_state": "finished",
+                "reason": "exited",
+                "lifecycle": "ended"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
