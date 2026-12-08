@@ -108,6 +108,20 @@ _Avoid_: snapshot dump, bootstrap stream, resync window
 受特定 **Harness** 原生能力或接入形态限制、当前 **Adapter** 无法直接观测的运行态维度声明，用于在维持统一 **Primary State** 稳定的前提下向消费方诚实传达观测完整度。
 _Avoid_: missing feature, low confidence, partial mode
 
+### Protocol Contract
+
+**Protocol Envelope**:
+每条上行观测消息共享的固定顶层结构，承载协议版本、去重标识、来源权威与作用域分流（以 `instance_id` 存在性区分连接级与实例级消息），并将业务语义隔离于 `payload` 对象中。
+_Avoid_: wrapper, header, packet, outer object
+
+**Canonical Read Model**:
+由 **Monitor Core** 归约产出、与传输层无关的标准只读状态视图（含单 **Agent Instance** 视图与顶层 **Session** 聚合视图），供下游消费方直接展示并作为一致性断言基准。
+_Avoid_: output DTO, UI state, view model, projection
+
+**Conformance Vector**:
+语言无关的声明式协议一致性测试用例，通过输入帧序列与虚拟时钟/探活激励验证 **Monitor Core** 状态归约、**Aggregated State** 计算及 JSON Schema 校验结果。
+_Avoid_: fixture, mock test, golden file, unit test
+
 ### Primary States
 
 **idle**:
