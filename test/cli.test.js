@@ -40,3 +40,11 @@ test('Hook failures stay silent, and agy can continue its own permission checks 
   assert.deepEqual(run(['hook', 'codex', '--sync'], '{"session_id":"s","hook_event_name":"Stop"}'), silent)
   assert.deepEqual(run(['hook', 'agy'], event), { ...silent, stdout: '{"decision":"allow"}\n' })
 })
+
+test('Codex scan identifies a missing writer directory without printing the lock probe', () => {
+  const result = run(['scan', 'codex'], '', { CODEX_HOME: '/dev/null/missing' })
+  assert.equal(result.status, 1)
+  assert.equal(result.stdout, '')
+  assert.match(result.stderr, /thread-writer-locks/)
+  assert.doesNotMatch(result.stderr, /import fcntl|Traceback/)
+})

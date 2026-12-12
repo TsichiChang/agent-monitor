@@ -43,6 +43,17 @@ for file in os.scandir(sys.argv[1]):
 print(json.dumps(active))
 `
 
+async function activeWriters(home) {
+  const locks = join(home, 'thread-writer-locks')
+  try {
+    const { stdout } = await promisify(execFile)('python3', ['-I', '-S', '-c', lockProbe, locks], { timeout: 5000 })
+    return new Map(JSON.parse(stdout))
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error('Codex scan requires python3 on PATH')
+    throw new Error('Cannot read Codex writer locks in ' + locks)
+  }
+}
+
 function database(path) {
   // SQLite can create -wal and -shm even on a read-only connection to a closed WAL database.
   const url = pathToFileURL(path)
@@ -137,8 +148,7 @@ function diskSnapshot(row, turn, pid, scannedAt, lifecycle = 'alive') {
 
 export async function scan({ home = process.env.CODEX_HOME || join(homedir(), '.codex') } = {}) {
   const scannedAt = new Date().toISOString()
-  const locks = join(home, 'thread-writer-locks')
-  const { stdout } = await promisify(execFile)('python3', ['-I', '-S', '-c', lockProbe, locks], { timeout: 5000 })
+  const writers = await activeWriters(home)
   const state = database(join(home, 'state_5.sqlite'))
   let history
   try {
@@ -160,7 +170,6 @@ export async function scan({ home = process.env.CODEX_HOME || join(homedir(), '.
       if (row.source?.startsWith('{')) row.source = parseRecord(row.source)
       return internal(row.source, row.threadSource) ? undefined : row
     }
-    const writers = new Map(JSON.parse(stdout))
     const messages = []
     for (const [id, pid] of writers) {
       const row = readThread(id)
