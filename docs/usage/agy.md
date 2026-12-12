@@ -9,12 +9,12 @@
 ```json
 {
   "agent-monitor": {
-    "SessionStart": [{"command": "/opt/homebrew/bin/node /opt/agent-monitor/bin/agent-monitor.js hook agy"}],
-    "PreInvocation": [{"command": "/opt/homebrew/bin/node /opt/agent-monitor/bin/agent-monitor.js hook agy"}],
-    "PostInvocation": [{"command": "/opt/homebrew/bin/node /opt/agent-monitor/bin/agent-monitor.js hook agy"}],
-    "PreToolUse": [{"matcher": "*", "hooks": [{"command": "/opt/homebrew/bin/node /opt/agent-monitor/bin/agent-monitor.js hook agy"}]}],
-    "PostToolUse": [{"matcher": "*", "hooks": [{"command": "/opt/homebrew/bin/node /opt/agent-monitor/bin/agent-monitor.js hook agy"}]}],
-    "Stop": [{"command": "/opt/homebrew/bin/node /opt/agent-monitor/bin/agent-monitor.js hook agy"}]
+    "SessionStart": [{"command": "/absolute/path/to/node /absolute/path/to/agent-monitor/bin/agent-monitor.js hook agy"}],
+    "PreInvocation": [{"command": "/absolute/path/to/node /absolute/path/to/agent-monitor/bin/agent-monitor.js hook agy"}],
+    "PostInvocation": [{"command": "/absolute/path/to/node /absolute/path/to/agent-monitor/bin/agent-monitor.js hook agy"}],
+    "PreToolUse": [{"matcher": "*", "hooks": [{"command": "/absolute/path/to/node /absolute/path/to/agent-monitor/bin/agent-monitor.js hook agy"}]}],
+    "PostToolUse": [{"matcher": "*", "hooks": [{"command": "/absolute/path/to/node /absolute/path/to/agent-monitor/bin/agent-monitor.js hook agy"}]}],
+    "Stop": [{"command": "/absolute/path/to/node /absolute/path/to/agent-monitor/bin/agent-monitor.js hook agy"}]
   }
 }
 ```
@@ -29,7 +29,7 @@
 {
   "statusLine": {
     "type": "command",
-    "command": "/opt/homebrew/bin/node /opt/agent-monitor/bin/agent-monitor.js statusline agy",
+    "command": "/absolute/path/to/node /absolute/path/to/agent-monitor/bin/agent-monitor.js statusline agy",
     "stack_with_default": true
   }
 }

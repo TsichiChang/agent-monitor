@@ -4,15 +4,15 @@
 
 ## 转发命令 Hook
 
-在受信任的 Codex `hooks.json` 中合并需要的事件。用 `command -v node` 和仓库绝对路径替换示例中的两处路径。按 Codex 的提示核对并信任命令。
+在受信任的 Codex `hooks.json` 中合并需要的事件。用 `node -p process.execPath` 和仓库绝对路径替换示例中的两处路径。按 Codex 的提示核对并信任命令。
 
 ```json
 {
   "hooks": {
-    "SessionStart": [{ "hooks": [{ "type": "command", "async": true, "command": "/opt/homebrew/bin/node /absolute/path/agent-monitor/bin/agent-monitor.js hook codex" }] }],
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "async": true, "command": "/opt/homebrew/bin/node /absolute/path/agent-monitor/bin/agent-monitor.js hook codex" }] }],
-    "Stop": [{ "hooks": [{ "type": "command", "async": true, "command": "/opt/homebrew/bin/node /absolute/path/agent-monitor/bin/agent-monitor.js hook codex" }] }],
-    "SessionEnd": [{ "hooks": [{ "type": "command", "async": true, "command": "/opt/homebrew/bin/node /absolute/path/agent-monitor/bin/agent-monitor.js hook codex" }] }]
+    "SessionStart": [{ "hooks": [{ "type": "command", "async": true, "command": "/absolute/path/to/node /absolute/path/agent-monitor/bin/agent-monitor.js hook codex" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "async": true, "command": "/absolute/path/to/node /absolute/path/agent-monitor/bin/agent-monitor.js hook codex" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "async": true, "command": "/absolute/path/to/node /absolute/path/agent-monitor/bin/agent-monitor.js hook codex" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "async": true, "command": "/absolute/path/to/node /absolute/path/agent-monitor/bin/agent-monitor.js hook codex" }] }]
   }
 }
 ```

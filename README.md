@@ -42,6 +42,12 @@ node bin/agent-monitor.js serve | jq --unbuffered -c \
 - `mirror codex` 和 `mirror agy` 从标准输入读取宿主转发的双向 JSON-RPC 消息副本，每行一个对象。原客户端继续处理原始流和审批。同一实例选一个来源报告回合起止，其他来源用于补充缺失信号。
 - 纯 Hook 从下一条可见事件开始观察。来源只能推测时，查看实例的 `confidence` 和 `blind_spots`。例如 Codex 的 `PermissionRequest` 也可能由其他 Hook 自动处理，单独看到它会保留原状态。
 
+进程启动耗时受操作系统调度和运行时安装方式影响，整个同步命令偶尔会超过 50 毫秒。需要稳定跟踪审批时，优先使用已有宿主的常驻镜像或 pi 扩展。若本机已有 Bun，也可只用它运行 `hook` 和 `statusline`。下面的命令在 macOS 上用 Bun 1.4.5 验证过。两项参数分别关闭自动读取工作目录的环境文件和自动安装依赖。安装、监听和扫描仍使用 Node.js。
+
+```sh
+/absolute/path/to/bun --no-env-file --no-install /absolute/path/to/agent-monitor/bin/agent-monitor.js hook agy
+```
+
 ## 选择传输路径
 
 所有进程使用同一用户、同一条路径。显式指定 `AGENT_MONITOR_SOCKET` 时用独立目录中的绝对路径。默认依次选用 `$XDG_RUNTIME_DIR/agent-monitor/ingest.sock` 和 `$HOME/.agent-monitor/ingest.sock`。目录权限为 `0700`，socket 为 `0600`。入口单向接收 UTF-8 NDJSON，单帧含换行最多 64 KiB。状态只保存在内存中。

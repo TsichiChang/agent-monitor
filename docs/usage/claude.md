@@ -10,10 +10,10 @@
 {
   "hooks": {
     "SessionStart": [
-      { "hooks": [{ "type": "command", "command": "/opt/homebrew/bin/node /Users/me/agent-monitor/bin/agent-monitor.js hook claude", "async": true }] }
+      { "hooks": [{ "type": "command", "command": "/absolute/path/to/node /absolute/path/to/agent-monitor/bin/agent-monitor.js hook claude", "async": true }] }
     ],
     "Stop": [
-      { "hooks": [{ "type": "command", "command": "/opt/homebrew/bin/node /Users/me/agent-monitor/bin/agent-monitor.js hook claude", "async": true }] }
+      { "hooks": [{ "type": "command", "command": "/absolute/path/to/node /absolute/path/to/agent-monitor/bin/agent-monitor.js hook claude", "async": true }] }
     ]
   }
 }
