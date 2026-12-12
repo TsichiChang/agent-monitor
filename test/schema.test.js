@@ -24,3 +24,12 @@ test('A v1 reader ignores additions, normalizes reasons and drops incompatible f
   assert.equal(readFrame(null).error, 'invalid_frame_dropped')
   assert.equal(future.payload.reason, 'quantum_planning')
 })
+
+test('Text and opaque identifiers honor their UTF-8 byte limits inside a payload', () => {
+  const payload = { ...future.payload, metadata: { title: '看'.repeat(171) } }
+  assert.equal(readFrame({ ...future, payload }).error, 'invalid_frame_dropped')
+  assert.equal(readFrame({ ...future, payload: {
+    ...future.payload,
+    pending_blockers: [{ kind: 'user_question', blocker_id: '😃'.repeat(33) }],
+  } }).error, 'invalid_frame_dropped')
+})

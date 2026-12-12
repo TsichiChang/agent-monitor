@@ -31,10 +31,7 @@ export function frameError(input) {
   if (typeof input?.type === 'string' && !Object.hasOwn(catalog.payloads, input.type)) {
     return 'unknown_type_dropped'
   }
-  if (!validFrame(input) || Buffer.byteLength(input.adapter_id) > 128 ||
-      Buffer.byteLength(input.event_id) > 128 || Buffer.byteLength(input.instance_id ?? '') > 256) {
-    return 'invalid_frame_dropped'
-  }
+  if (!validFrame(input)) return 'invalid_frame_dropped'
 }
 
 export function readFrame(input) {
