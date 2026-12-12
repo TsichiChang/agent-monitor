@@ -12,7 +12,9 @@ export function inOrder(node, frame, { connection, replay }) {
   const time = Date.parse(frame.occurred_at)
   const last = node.order
   const epoch = connection?.epoch
-  const same = last?.adapter_id === adapter_id && last.epoch === epoch
+  // Separate Hook processes can finish in either order. Arbitrate their concurrent
+  // events by phase even though they share a stable Adapter ID.
+  const same = last?.adapter_id === adapter_id && last.epoch === epoch && frame.source_kind !== 'hook'
   const tier = authority[frame.source_kind]
   const phase = phases[type] ?? 3
   const turn = frame.payload.turn_id

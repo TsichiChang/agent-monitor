@@ -57,7 +57,7 @@ export class MonitorCore {
     this.#sources.observe(node, frame, source)
     const link = type === 'topology.linked'
     const accepted = link || (permits(node.view, frame) && inOrder(node, frame, source))
-    if (!accepted && type !== 'state.snapshot') return
+    if (!accepted && type !== 'state.snapshot' && type !== 'instance.started') return
 
     this.#instances.set(instance_id, node)
     this.revision++
@@ -65,6 +65,11 @@ export class MonitorCore {
     const topology = link ? payload : payload.topology
     if (topology && !this.#topology.link(node, topology, time, now, !accepted)) this.record('cycle_rejected')
     this.#metadata(node, payload, !accepted, now)
+    if (type === 'instance.started' && node.order?.adapter_id === adapter_id) {
+      const spots = payload.blind_spots ?? []
+      node.declaration = { adapter_id, spots }
+      if (!accepted) node.view.blind_spots = [...new Set([...node.view.blind_spots, ...spots])]
+    }
     if (!accepted) return
 
     if (!node.sources.has(adapter_id)) node.sources.set(adapter_id, undefined)

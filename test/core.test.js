@@ -315,6 +315,22 @@ test('a higher seq can start a new turn immediately, while a late cold snapshot 
   assert.equal(instance().state_since, iso(10))
 })
 
+test('A concurrent startup Hook can fill metadata without rolling an active turn back to idle', () => {
+  const { send, instance, advance } = monitor()
+  const hook = { adapter_id: 'codex-hook', source_kind: 'hook', harness: 'codex' }
+  send('turn.started', { turn_id: 't' }, hook, 'submit')
+  advance(2)
+  send('instance.started', { metadata: { cwd: '/example' }, blind_spots: ['approval_state'] }, hook, 'start')
+  assert.equal(instance().primary_state, 'working')
+  assert.equal(instance().metadata.cwd, '/example')
+  assert.deepEqual(instance().blind_spots, ['approval_state'])
+  send('turn.ended', { turn_id: 't' }, hook, 'stop')
+  advance(1)
+  send('turn.activity', { turn_id: 't' }, hook, 'model')
+  assert.equal(instance().reason, 'turn_completed')
+  assert.deepEqual(instance().blind_spots, ['approval_state'])
+})
+
 test('cross-source arbitration uses authority then phase inside the inclusive 50 ms window', () => {
   const { send, instance } = monitor()
   const hook = { adapter_id: 'hook', source_kind: 'hook' }

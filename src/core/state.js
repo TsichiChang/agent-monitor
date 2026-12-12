@@ -118,9 +118,6 @@ export function permits(view, { type, source_kind, payload }) {
 export function reduce(node, { type, adapter_id, payload }, classify) {
   const { view } = node
   view.confidence = payload.confidence ?? 'authoritative'
-  if (type === 'instance.started') {
-    node.declaration = { adapter_id, spots: [...(payload.blind_spots ?? [])] }
-  }
   const defaults = node.sources.get(adapter_id)?.defaults ?? []
   const structural = node.declaration?.adapter_id === adapter_id ? node.declaration.spots : []
   view.blind_spots = [...new Set([...defaults, ...structural, ...(payload.blind_spots ?? [])])]
