@@ -24,17 +24,22 @@ export function project(frame) {
   return result
 }
 
-export function readFrame(input) {
+export function frameError(input) {
   if (typeof input?.protocol_version === 'string' && !input.protocol_version.startsWith('1.')) {
-    return { error: 'incompatible_version' }
+    return 'incompatible_version'
   }
   if (typeof input?.type === 'string' && !Object.hasOwn(catalog.payloads, input.type)) {
-    return { error: 'unknown_type_dropped' }
+    return 'unknown_type_dropped'
   }
   if (!validFrame(input) || Buffer.byteLength(input.adapter_id) > 128 ||
       Buffer.byteLength(input.event_id) > 128 || Buffer.byteLength(input.instance_id ?? '') > 256) {
-    return { error: 'invalid_frame_dropped' }
+    return 'invalid_frame_dropped'
   }
+}
+
+export function readFrame(input) {
+  const error = frameError(input)
+  if (error) return { error }
   const frame = project(input)
   if (frame.type === 'state.snapshot' && !catalog.reasons.includes(frame.payload.reason)) {
     frame.payload.reason = 'unknown'
