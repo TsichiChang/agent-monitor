@@ -1,0 +1,57 @@
+# 接入 Google Antigravity
+
+在仓库根目录用 Node.js 24 或更高版本执行 `npm ci`，再运行 `node bin/agent-monitor.js serve`。交互式 CLI 推荐组合使用 Hook 和状态栏。已有 ACP 宿主可单独镜像回合和人工请求。同一会话只选一个来源报告回合起止，以免重复通知。
+
+## 配置 Hook 和状态栏
+
+将下例合入工作区 `.agents/hooks.json` 或全局 `~/.gemini/config/hooks.json`。把示例中的 Node 和仓库路径换成本机绝对路径。工具类事件需要 `matcher` 包装，其他事件直接填写命令。
+
+```json
+{
+  "agent-monitor": {
+    "SessionStart": [{"command": "/opt/homebrew/bin/node /opt/agent-monitor/bin/agent-monitor.js hook agy"}],
+    "PreInvocation": [{"command": "/opt/homebrew/bin/node /opt/agent-monitor/bin/agent-monitor.js hook agy"}],
+    "PostInvocation": [{"command": "/opt/homebrew/bin/node /opt/agent-monitor/bin/agent-monitor.js hook agy"}],
+    "PreToolUse": [{"matcher": "*", "hooks": [{"command": "/opt/homebrew/bin/node /opt/agent-monitor/bin/agent-monitor.js hook agy"}]}],
+    "PostToolUse": [{"matcher": "*", "hooks": [{"command": "/opt/homebrew/bin/node /opt/agent-monitor/bin/agent-monitor.js hook agy"}]}],
+    "Stop": [{"command": "/opt/homebrew/bin/node /opt/agent-monitor/bin/agent-monitor.js hook agy"}]
+  }
+}
+```
+
+[原生 Hook](https://antigravity.google/docs/hooks.md) 的输入用 `hookEventName` 和 `conversationId`。即使监控端离线，`PreToolUse` 也返回 `{"decision":"allow"}`，由后续 Hook 和默认策略继续判定。终止时返回 `{"decision":"stop"}`。纯 Hook 将 `ask_question` 视为推断提示，每次独立启动，无法跨进程核对并行提问。需要逐项跟踪时用 ACP。
+
+在 `~/.gemini/antigravity-cli/settings.json` 中配置[状态栏](https://antigravity.google/docs/cli/statusline.md)。`stack_with_default` 保留内建显示。已有自定义脚本时，让原脚本把同一份标准输入复制给观察命令并保留原显示输出。
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "/opt/homebrew/bin/node /opt/agent-monitor/bin/agent-monitor.js statusline agy",
+    "stack_with_default": true
+  }
+}
+```
+
+状态栏以 `conversation_id` 对齐会话，兼容 `session_id`。`tool_confirmation_pending: true` 表示可见审批弹窗，下一次工作或空闲快照会撤回提示。排队消息数、后台任务数及缺少 ID 的子代理列表都保持在本机。
+
+## 镜像 ACP 消息
+
+由现有宿主把同一条 ACP 连接的双向 JSON-RPC 消息按原顺序复制到 `node bin/agent-monitor.js mirror agy` 的标准输入，每行一个 JSON 对象。宿主保留原通道、审批权和对话内容的处理权。只转发实际需要人工处理的审批。示例展示一次回合和一次表单关闭。
+
+```ndjson
+{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"main","prompt":[]}}
+{"jsonrpc":"2.0","id":"1","method":"elicitation/create","params":{"sessionId":"main","mode":"form","message":"确认","requestedSchema":{"type":"object","properties":{}}}}
+{"jsonrpc":"2.0","id":"1","result":{"action":"cancel"}}
+{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}
+```
+
+- 每条 ACP 连接使用一个 `createAcpObserver()`，调用 `observe(rpc)` 获得事件，监控连接重连时用 `snapshots()` 补报。默认按完整镜像处理，`sessionId` 须与原生会话 ID 对齐。只有宿主局部 ID 或只见部分请求时，在宿主代码中用 `createAcpObserver({ scope: 'editor', complete: false })`，生成 `agy:acp:editor:<sessionId>` 并省略全量阻塞列表。
+- [权限选择](https://agentclientprotocol.com/protocol/v1/tool-calls)按请求选项配对。[URL 表单](https://agentclientprotocol.com/protocol/v1/elicitation)接受后继续等待同一 `elicitationId` 的完成通知。双向请求共用同类型同值 ID 且错误响应缺少方向时，观察端跳过这条歧义响应。
+- [子会话](https://agentclientprotocol.com/protocol/v1/subagents)沿用自己的 ID，`subagent_update` 的外层会话提供直接父边。`session/load` 期间忽略历史进度，保留实时请求。镜像只上报状态和必要元数据，问答、工具正文、授权链接和用量留在原通道。
+
+## 扫描已打开的会话
+
+`node bin/agent-monitor.js scan agy` 扫描一次，`node bin/agent-monitor.js watch agy` 持续核对。需能从 PATH 调用 [`agy conversations list --limit 0`](https://antigravity.google/docs/cli/conversations.md)。只查询列表中 `active` 的完整 ID。索引来自 `~/.gemini/` 下的 `antigravity-cli`、`antigravity`、`antigravity-ide`。扫描以只读方式打开支持 WAL 的 `conversation_summaries.db`，按需读取轨迹末尾最多 64 KiB。单独的文件、运行标志、修改时间或组名都不足以建立活跃实例或 Swarm 关系。
+
+列表有效且没有活跃会话时返回空数组。命令失败、列表残缺、活跃 ID 缺索引、索引冲突或读取异常时抛错，调用方跳过本次全量对账。可选参数 `scan({ home, executable, dataDirs })` 分别指定 CLI 的 HOME、可执行文件和要查询的索引根目录数组。自定义目录仍需可由列表核实活跃 ID。只有 ACP 宿主能看到的会话使用镜像接入。
