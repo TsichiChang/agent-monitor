@@ -7,6 +7,10 @@ function active({ view }) {
   return view.lifecycle === 'alive' && view.primary_state !== 'stale'
 }
 
+function sameProcess(a, b) {
+  return a?.pid === b.pid && a.started_at === b.started_at
+}
+
 function seen(node, now) {
   node.lastSeen = now
   node.view.last_seen_at = iso(now)
@@ -54,9 +58,9 @@ export class MonitorCore {
     if (!instance_id) return this.#control(frame, connectionId, source.connection, now)
 
     const node = this.#instances.get(instance_id) ?? createInstance(frame)
-    this.#sources.observe(node, frame, source)
     const link = type === 'topology.linked'
     const accepted = link || (permits(node.view, frame) && inOrder(node, frame, source))
+    this.#sources.observe(node, frame, source, accepted && !link)
     if (!accepted && type !== 'state.snapshot' && type !== 'instance.started') return
 
     this.#instances.set(instance_id, node)
@@ -126,10 +130,9 @@ export class MonitorCore {
       else node.inferred.delete(key)
       return true
     }
-    if (payload.process && assign('process', node.view.process)) {
+    if (payload.process && !sameProcess(node.deadProcess, payload.process) && assign('process', node.view.process)) {
       const old = node.view.process
-      if (old?.pid !== payload.process.pid || old.started_at !== payload.process.started_at ||
-          old.shared !== payload.process.shared) {
+      if (!sameProcess(old, payload.process) || old.shared !== payload.process.shared) {
         node.exclusiveAlive = false
         node.nextProbe = now + this.#timeouts.probeIntervalMs
       }
@@ -166,6 +169,7 @@ export class MonitorCore {
     if (!target || !transition(node, time, ...target)) return
     node.changedAt = now
     if (!active(node)) node.sources.clear()
+    else if (node.deadProcess && sameProcess(node.view.process, node.deadProcess)) node.view.process = null
     this.#onChange?.()
   }
 
@@ -191,9 +195,11 @@ export class MonitorCore {
     if (alive === false) {
       for (const other of this.#instances.values()) {
         const { process } = other.view
-        if (active(other) && process?.pid === fingerprint.pid && process.started_at === fingerprint.started_at) {
-          this.#stale(other, now, 'process_lost')
-        }
+        if (!sameProcess(process, fingerprint)) continue
+        other.deadProcess = process
+        other.exclusiveAlive = false
+        other.nextProbe = undefined
+        if (active(other)) this.#stale(other, now, 'process_lost')
       }
     }
     return alive

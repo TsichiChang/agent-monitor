@@ -40,7 +40,7 @@ function resetTurn(entry) {
 }
 
 // One observer per mirrored app-server. It only retains evidence needed for replay.
-export function createDaemonObserver({ complete = true } = {}) {
+export function createDaemonObserver({ complete = true, onCoverageLost } = {}) {
   const epoch = randomUUID()
   const gaps = ['background_tasks', 'process_liveness']
   if (!complete) gaps.push('approval_state', 'user_question')
@@ -129,7 +129,7 @@ export function createDaemonObserver({ complete = true } = {}) {
     save(entry, updatedAt)
     if (!start) return [snapshot(entry)]
     const payload = { ...entry.details, blind_spots: [...gaps] }
-    const messages = [{ type: 'instance.started', instance_id: entry.instance_id, payload }]
+    const messages = [{ type: 'instance.started', instance_id: entry.instance_id, occurred_at: entry.at, payload }]
     if (entry.state.primary_state !== 'idle') messages.push(snapshot(entry))
     return messages
   }
@@ -290,9 +290,12 @@ export function createDaemonObserver({ complete = true } = {}) {
     }
     const status = thread?.status ?? (method === 'thread/status/changed' && params?.status)
     if (method === 'thread/closed' || status?.type === 'notLoaded') {
-      threads.delete(id)
-      return method === 'thread/closed'
-        ? [{ type: 'instance.ended', instance_id, payload: { reason: 'exited' } }] : []
+      const removed = threads.delete(id)
+      if (method === 'thread/closed') {
+        return [{ type: 'instance.ended', instance_id, payload: { reason: 'exited' } }]
+      }
+      if (removed) onCoverageLost?.()
+      return []
     }
 
     if (query) {

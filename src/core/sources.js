@@ -15,7 +15,8 @@ export function inOrder(node, frame, { stream, replay }) {
   const tier = authority[frame.source_kind]
   const phase = phases[type] ?? 3
   const turn = frame.payload.turn_id
-  if (replay && time < last?.time) return false
+  const restoring = type === 'state.snapshot' && node.view.primary_state === 'stale'
+  if ((replay || restoring) && time < last?.time) return false
   if (same) {
     // A sequence orders live events. Replayed snapshots retain their native time.
     if (time < last.time && (type === 'state.snapshot' || !seq)) return false
@@ -23,7 +24,7 @@ export function inOrder(node, frame, { stream, replay }) {
     const delta = time - last.time
     if (delta < -50) return false
     if (delta <= 50 && tier < last.tier) return false
-    if (delta <= 50 && tier === last.tier) {
+    if (delta <= 50 && tier === last.tier && !restoring) {
       const differentTurn = turn && last.turn && turn !== last.turn
       if (differentTurn ? delta < 0 : phase < last.phase) return false
     }
@@ -77,16 +78,17 @@ export class Sources {
     return { connection, batch, replay, stream: connection?.epoch ?? id }
   }
 
-  observe(node, { adapter_id, payload }, { connection, batch, replay }) {
+  observe(node, { adapter_id, payload }, { connection, batch, replay }, accepted) {
     // A coarse replay can restore the lease while the reducer keeps a more precise state.
     if (connection) {
       node.sources.set(adapter_id, connection)
       node.graceUntil = undefined
     }
-    for (const open of this.#batches.values()) {
-      if (open.adapter_id === adapter_id) open.candidates.delete(node)
+    if (accepted && !replay) {
+      for (const open of this.#batches.values()) open.candidates.delete(node)
     }
     if (replay && batch?.adapter_id === adapter_id && (!payload.sync_id || payload.sync_id === batch.sync_id)) {
+      batch.candidates.delete(node)
       batch.snapshots.push(node)
     }
   }

@@ -18,6 +18,7 @@ export function createInstance({ instance_id, harness }) {
 export function transition(node, time, primary_state, reason, lifecycle = 'alive') {
   const { view } = node
   if (view.primary_state === primary_state && view.reason === reason && view.lifecycle === lifecycle) return false
+  if (primary_state !== 'waiting_input') node.questionHints = undefined
   node.since = Math.max(time, node.since ?? -Infinity)
   if (primary_state === 'finished' && reason === 'turn_completed') {
     node.completedAt = node.since
@@ -35,6 +36,13 @@ function resolve(blockers, { blocker_id, kind, clear_all }) {
   return blockers
 }
 
+function resume(node) {
+  if (!node.questionHints?.size) return ['working', 'running']
+  node.view.confidence = 'inferred'
+  node.view.blind_spots = node.questionHints.values().next().value
+  return ['waiting_input', 'user_question']
+}
+
 function background(view, payload = {}) {
   view.background_tasks = payload.background_tasks ?? []
   view.background_task_count = payload.background_task_count ?? view.background_tasks.length
@@ -49,16 +57,19 @@ const reasons = {
   stale: ['heartbeat_timeout', 'adapter_disconnected', 'process_lost'],
 }
 
-function snapshotTarget(view, payload) {
+function snapshotTarget(node, payload) {
+  const { view } = node
   const { primary_state, lifecycle, reason, pending_blockers } = payload
   background(view, payload)
   if (pending_blockers) {
+    node.questionHints = undefined
     const blockers = new Map(pending_blockers.map(b => [b.blocker_id, b]))
     view.pending_blockers = [...blockers.values()]
   }
   if (lifecycle === 'alive' && ['working', 'idle', 'finished'].includes(primary_state)) {
     if (!pending_blockers) view.pending_blockers = view.pending_blockers.filter(b => b.blocker_id)
     if (view.pending_blockers.length) return ['waiting_input', view.pending_blockers[0].kind]
+    if (primary_state === 'working' && node.questionHints?.size) return resume(node)
   }
   const allowed = primary_state === 'finished' && lifecycle === 'ended' ? ['exited', 'cancelled'] : reasons[primary_state]
   if (allowed.includes(reason)) return [primary_state, reason, lifecycle]
@@ -95,8 +106,8 @@ function ordinary(view, type) {
 
 export function permits(view, { type, source_kind, payload }) {
   if (type !== 'state.snapshot') {
-    if (['turn.started', 'instance.started', 'instance.ended'].includes(type)) return true
-    if (view.lifecycle === 'ended') return payload.fatal === true
+    if (type === 'turn.started' || type === 'instance.ended') return true
+    if (view.lifecycle === 'ended') return type === 'instance.started' || payload.fatal === true
     if (view.primary_state === 'error') {
       return ['turn.activity', 'turn.interrupted', 'hitl.requested', 'error.occurred',
         'background_wait.started', 'background_wait.ended'].includes(type)
@@ -115,12 +126,20 @@ export function permits(view, { type, source_kind, payload }) {
   return true
 }
 
-export function reduce(node, { type, adapter_id, payload }, classify) {
+export function reduce(node, { type, adapter_id, source_kind, payload }, classify) {
   const { view } = node
-  view.confidence = payload.confidence ?? 'authoritative'
   const defaults = node.sources.get(adapter_id)?.defaults ?? []
   const structural = node.declaration?.adapter_id === adapter_id ? node.declaration.spots : []
-  view.blind_spots = [...new Set([...defaults, ...structural, ...(payload.blind_spots ?? [])])]
+  const spots = [...new Set([...defaults, ...structural, ...(payload.blind_spots ?? [])])]
+  // Each Hook source can retract its own inference. Confirmed blockers take precedence.
+  if (type === 'state.snapshot' && source_kind === 'hook' && payload.confidence === 'inferred' &&
+      payload.primary_state === 'waiting_input' && payload.reason === 'user_question' && !payload.pending_blockers) {
+    node.questionHints ??= new Map()
+    node.questionHints.set(adapter_id, spots)
+    if (view.primary_state === 'waiting_input' && view.pending_blockers.length) return
+  }
+  view.confidence = payload.confidence ?? 'authoritative'
+  view.blind_spots = spots
   if (type === 'turn.started' || type === 'turn.interrupted') node.digestedAt = node.order.time
   if (!ordinary(view, type)) view.diagnostics = { skipped_intermediate: true }
   else if (type !== 'turn.activity' || view.primary_state !== 'waiting_input') delete view.diagnostics
@@ -146,19 +165,21 @@ export function reduce(node, { type, adapter_id, payload }, classify) {
       !type.startsWith('hitl.') && !type.startsWith('turn.') && type !== 'state.snapshot') return
   switch (type) {
     case 'state.snapshot':
-      return snapshotTarget(view, payload)
+      return snapshotTarget(node, payload)
     case 'instance.started':
       return ['idle', payload.initial_reason ?? 'initialized']
     case 'turn.started':
+      node.questionHints = undefined
       view.pending_blockers = view.pending_blockers.filter(b => b.blocker_id)
       if (view.pending_blockers.length) return ['waiting_input', view.pending_blockers[0].kind]
       return ['working', 'running']
     case 'turn.activity':
+      node.questionHints?.delete(adapter_id)
       if (view.pending_blockers.some(b => b.blocker_id)) return
       view.pending_blockers = []
       if (view.primary_state === 'working' &&
           ['waiting_background', 'waiting_subagent', 'retrying', 'compacting'].includes(view.reason)) return
-      return ['working', 'running']
+      return resume(node)
     case 'retry.started':
       return ['working', 'retrying']
     case 'retry.ended':
@@ -186,7 +207,7 @@ export function reduce(node, { type, adapter_id, payload }, classify) {
     case 'hitl.resolved':
       view.pending_blockers = resolve(view.pending_blockers, payload)
       if (view.pending_blockers.length) return ['waiting_input', view.pending_blockers[0].kind]
-      return ['working', 'running']
+      return resume(node)
     case 'turn.ended':
       if (classify) return ['working', 'classifying']
       return ['finished', 'turn_completed']

@@ -19,7 +19,9 @@
 }
 ```
 
-[原生 Hook](https://antigravity.google/docs/hooks.md) 的输入用 `hookEventName` 和 `conversationId`。即使监控端离线，`PreToolUse` 也返回 `{"decision":"allow"}`，由后续 Hook 和默认策略继续判定。终止时返回 `{"decision":"stop"}`。纯 Hook 将 `ask_question` 视为推断提示，每次独立启动，无法跨进程核对并行提问。需要逐项跟踪时用 ACP。
+[原生 Hook](https://antigravity.google/docs/hooks.md) 的输入用 `hookEventName` 和 `conversationId`。即使监控端离线，`PreToolUse` 也返回 `{"decision":"allow"}`，由后续 Hook 和默认策略继续判定。终止时返回 `{"decision":"stop"}`。
+
+纯 Hook 将 `ask_question` 标记为推断提示（`confidence: "inferred"`），`pending_blockers` 保持为空。短连接用会话 ID 和 `toolCall.id` 的摘要区分提问来源。`PostToolUse` 只撤回对应提问，其他工具返回时继续等待。缺少调用 ID 的提问在同一会话中共用一个提示。漏掉回调时，由回合结束、中断、失败或新一轮开始清理。需要确认每笔人工请求时使用 ACP。
 
 在 `~/.gemini/antigravity-cli/settings.json` 中配置[状态栏](https://antigravity.google/docs/cli/statusline.md)。`stack_with_default` 保留内建显示。已有自定义脚本时，让原脚本把同一份标准输入复制给观察命令并保留原显示输出。
 
@@ -48,7 +50,7 @@
 
 - 每条 ACP 连接使用一个 `createAcpObserver()`，调用 `observe(rpc)` 获得事件，监控连接重连时用 `snapshots()` 补报。默认按完整镜像处理，`sessionId` 须与原生会话 ID 对齐。只有宿主局部 ID 或只见部分请求时，在宿主代码中用 `createAcpObserver({ scope: 'editor', complete: false })`，生成 `agy:acp:editor:<sessionId>` 并省略全量阻塞列表。
 - [权限选择](https://agentclientprotocol.com/protocol/v1/tool-calls)按请求选项配对。[URL 表单](https://agentclientprotocol.com/protocol/v1/elicitation)接受后继续等待同一 `elicitationId` 的完成通知。双向请求共用同类型同值 ID 且错误响应缺少方向时，观察端跳过这条歧义响应。
-- [子会话](https://agentclientprotocol.com/protocol/v1/subagents)沿用自己的 ID，`subagent_update` 的外层会话提供直接父边。`session/load` 期间忽略历史进度，保留实时请求。镜像只上报状态和必要元数据，问答、工具正文、授权链接和用量留在原通道。
+- [子会话](https://agentclientprotocol.com/protocol/v1/subagents)沿用自己的 ID，`subagent_update` 的外层会话提供直接父边。`session/load` 期间忽略历史进度，保留实时请求。子会话状态变为 `unknown` 且没有待处理请求时，镜像重新核对当前覆盖范围。Monitor Core 结合其他来源判断是否失联。问答、工具正文、授权链接和用量留在原通道。
 
 ## 扫描已打开的会话
 

@@ -31,7 +31,7 @@ export function frameError(input) {
   if (typeof input?.type === 'string' && !Object.hasOwn(catalog.payloads, input.type)) {
     return 'unknown_type_dropped'
   }
-  if (!validFrame(input)) return 'invalid_frame_dropped'
+  if (!validFrame(input) || !Number.isFinite(Date.parse(input.occurred_at))) return 'invalid_frame_dropped'
 }
 
 export function readFrame(input) {

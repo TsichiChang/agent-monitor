@@ -1,9 +1,9 @@
-export function text(value) {
-  return typeof value === 'string' && value.trim() ? value : undefined
-}
+import { text } from '../text.js'
+
+export { text }
 
 export function identifier(value, limit = 128) {
-  if (text(value) && Buffer.byteLength(value) <= limit) return value
+  return text(value, limit)
 }
 
 export function internalAgent(type) {

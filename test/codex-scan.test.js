@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { fork, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import * as codex from '../src/adapters/codex.js'
 import { readFrame } from '../src/schema.js'
+import { listen } from '../src/transport.js'
 import { encodeFrame } from '../src/wire.js'
 
 function fixture(t) {
@@ -280,4 +281,110 @@ test('A writer index can only supply a regular Rollout file as history', async t
   writeFileSync(path, rollout('x'))
   await hold(t, locks, 'x')
   await assert.rejects(scan(home))
+})
+
+// Advance the real CLI by one polling interval after each observed batch.
+async function scanner(t, home, command = 'watch') {
+  const dir = mkdtempSync('/tmp/monitor-watch-')
+  const path = join(dir, 'in.sock')
+  const frames = []
+  const endpoint = await listen({
+    ingest(frame) { frames.push(frame) },
+    eof() {},
+    record: assert.fail,
+  }, { path })
+  const clock = `
+    import { mock } from 'node:test'
+    import { syncBuiltinESMExports } from 'node:module'
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+    syncBuiltinESMExports()
+    process.on('message', ms => mock.timers.tick(ms))
+  `
+  const child = fork(new URL('../bin/agent-monitor.js', import.meta.url), [command, 'codex'], {
+    env: { ...process.env, CODEX_HOME: home, AGENT_MONITOR_SOCKET: path, AGENT_MONITOR_DISABLED: '0' },
+    execArgv: command === 'watch' ? ['--import', 'data:text/javascript,' + encodeURIComponent(clock)] : [],
+  })
+  const closed = once(child, 'exit')
+  t.after(async () => {
+    if (child.connected) child.disconnect()
+    if (child.exitCode === null) child.kill()
+    await closed
+    await endpoint.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  async function batch() {
+    await t.waitFor(() => assert.ok(frames.some(f => ['adapter.sync_end', 'adapter.bye'].includes(f.type))),
+      { timeout: 3000 })
+    return frames.splice(0)
+  }
+  return { batch, advance(ms = 5000) { child.send(ms) } }
+}
+
+test('Codex watch keeps the last turn through a partial write and resumes full scans on recovery', async t => {
+  const { home, locks, state } = fixture(t)
+  const path = join(home, 'live.jsonl')
+  addThread(state, 'x', path, 'cli', 'legacy')
+  const start = { type: 'task_started', turn_id: 't' }
+  writeFileSync(path, rollout('x', start))
+  await hold(t, locks, 'x')
+  const watcher = await scanner(t, home)
+  const first = await watcher.batch()
+  const last = first.find(f => f.type === 'state.snapshot')
+  assert.equal(last.payload.primary_state, 'working')
+
+  writeFileSync(path, rollout('x', start) + '{"type":"event_msg"')
+  watcher.advance()
+  const partial = await watcher.batch()
+  assert.equal(partial.at(-1).payload.scope, 'partial')
+  const previous = partial.find(f => f.type === 'state.snapshot')
+  assert.equal(previous.occurred_at, last.occurred_at)
+  assert.equal(previous.payload.primary_state, 'working')
+  assert.ok(previous.payload.blind_spots.includes('turn_boundary'))
+
+  writeFileSync(path, rollout('x', start, { type: 'task_complete', turn_id: 't' }))
+  watcher.advance()
+  const recovered = await watcher.batch()
+  assert.equal(recovered.at(-1).payload.scope, 'full')
+  const finished = recovered.find(f => f.type === 'state.snapshot')
+  assert.equal(finished.payload.reason, 'turn_completed')
+  assert.ok(!finished.payload.blind_spots.includes('turn_boundary'))
+})
+
+test('a watcher with unreadable data lets leases expire and keeps polling for recovery', async t => {
+  const { home, locks, state } = fixture(t)
+  const path = join(home, 'live.jsonl')
+  addThread(state, 'x', path, 'cli', 'legacy')
+  writeFileSync(path, rollout('x'))
+  await hold(t, locks, 'x')
+  const watcher = await scanner(t, home)
+  await watcher.batch()
+  writeFileSync(path, '{"type":"event_msg"')
+  watcher.advance()
+  assert.equal((await watcher.batch()).at(-1).payload.scope, 'partial')
+
+  // A slow next scan must not renew the obsolete snapshot in the meantime.
+  writeFileSync(path, rollout('x', { type: 'task_started', turn_id: 'new' }))
+  watcher.advance(35000)
+  const recovered = await watcher.batch()
+  assert.deepEqual(recovered.map(f => f.type), ['adapter.sync_start', 'state.snapshot', 'adapter.sync_end'])
+  assert.equal(recovered[1].payload.primary_state, 'working')
+})
+
+test('scan and watch use stable, independent source IDs for each Codex profile', async t => {
+  const a = fixture(t).home
+  const b = fixture(t).home
+  const ids = new Set()
+  for (const command of ['scan', 'watch']) {
+    async function source(home) {
+      const client = await scanner(t, home, command)
+      const [first] = await client.batch()
+      assert.doesNotMatch(first.adapter_id, /codex-writers|\//)
+      return first.adapter_id
+    }
+    const id = await source(a)
+    assert.equal(await source(a + '/.'), id)
+    ids.add(id)
+    ids.add(await source(b))
+  }
+  assert.equal(ids.size, 4)
 })
