@@ -37,8 +37,8 @@ node bin/agent-monitor.js serve | jq --unbuffered -c \
 | [pi](docs/usage/pi.md) | 在 pi 中加载只读 Extension | 从扩展内存发送快照，断线后自动重连 |
 
 - 在 Hook 配置中使用 Node 和脚本的绝对路径。用 `node -p process.execPath` 确认 Node 路径。`hook` 和 `statusline` 读取单次标准输入，观测端离线时直接退出。`AGENT_MONITOR_DISABLED=1` 可临时停用 Adapter。
-- Claude 和 Codex 的异步 Hook 默认预算为 200 毫秒。`claude -p` 和 `codex exec` 可能在异步回调前退出。需要观察完整回合时，在 `SessionStart`、`Stop`、`SessionEnd` 的宿主配置中移除 `async`，并在对应命令末尾加 `--sync`，例如 `node bin/agent-monitor.js hook codex --sync`。同步回调和 agy 的预算为 50 毫秒，超时丢弃本次上报。
-- `scan` 执行一次。`watch` 首次接入后每 5 秒重新扫描一次。二者都需要在独立终端或启动脚本中显式运行。例如 `node bin/agent-monitor.js watch codex`。
+- Claude 和 Codex 的异步 Hook 默认预算为 200 毫秒。`claude -p` 和 `codex exec` 可能在异步回调前退出。需要观察完整回合时，在 `SessionStart`、`UserPromptSubmit`、`Stop`、`SessionEnd` 的宿主配置中移除 `async`，并在对应命令末尾加 `--sync`，例如 `node bin/agent-monitor.js hook codex --sync`。同步回调和 agy 的预算为 50 毫秒。高负载下，超时的回调会丢弃本次上报。
+- `scan` 执行一次。`watch` 首次接入后每 5 秒重新扫描一次。每个配置目录独立核对活跃会话。可在另一个终端运行 `node bin/agent-monitor.js watch codex`。
 - `mirror codex` 和 `mirror agy` 从标准输入读取宿主转发的双向 JSON-RPC 消息副本，每行一个对象。原客户端继续处理原始流和审批。同一实例选一个来源报告回合起止，其他来源用于补充缺失信号。
 - 纯 Hook 从下一条可见事件开始观察。来源只能推测时，查看实例的 `confidence` 和 `blind_spots`。例如 Codex 的 `PermissionRequest` 也可能由其他 Hook 自动处理，单独看到它会保留原状态。
 

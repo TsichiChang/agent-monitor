@@ -50,10 +50,12 @@
 
 - 每条 ACP 连接使用一个 `createAcpObserver()`，调用 `observe(rpc)` 获得事件，监控连接重连时用 `snapshots()` 补报。默认按完整镜像处理，`sessionId` 须与原生会话 ID 对齐。只有宿主局部 ID 或只见部分请求时，在宿主代码中用 `createAcpObserver({ scope: 'editor', complete: false })`，生成 `agy:acp:editor:<sessionId>` 并省略全量阻塞列表。
 - [权限选择](https://agentclientprotocol.com/protocol/v1/tool-calls)按请求选项配对。[URL 表单](https://agentclientprotocol.com/protocol/v1/elicitation)接受后继续等待同一 `elicitationId` 的完成通知。双向请求共用同类型同值 ID 且错误响应缺少方向时，观察端跳过这条歧义响应。
-- [子会话](https://agentclientprotocol.com/protocol/v1/subagents)沿用自己的 ID，`subagent_update` 的外层会话提供直接父边。`session/load` 期间忽略历史进度，保留实时请求。子会话状态变为 `unknown` 且没有待处理请求时，镜像重新核对当前覆盖范围。Monitor Core 结合其他来源判断是否失联。问答、工具正文、授权链接和用量留在原通道。
+- [子会话](https://agentclientprotocol.com/protocol/v1/subagents)沿用自己的 ID，`subagent_update` 的外层会话提供直接父边。`session/load` 期间忽略历史进度，保留实时请求。子会话状态变为 `unknown` 且没有待处理请求时，镜像重新核对当前覆盖范围。Monitor Core 结合其他来源判断是否失联。直接使用观察器时，传入 `onCoverageLost: () => connection.sync()`，并让连接的 `snapshots` 回调读取观察器缓存。问答、工具正文、授权链接和用量留在原通道。
+
+实测 agy 1.5.25 在一次 HTTP 400 后，Hook 的 `Stop` 报告了错误，ACP 的 `session/prompt` 返回了 `end_turn`。需要区分这类失败时，优先用 Hook 报告回合结果。
 
 ## 扫描已打开的会话
 
-`node bin/agent-monitor.js scan agy` 扫描一次，`node bin/agent-monitor.js watch agy` 持续核对。需能从 PATH 调用 [`agy conversations list --limit 0`](https://antigravity.google/docs/cli/conversations.md)。只查询列表中 `active` 的完整 ID。索引来自 `~/.gemini/` 下的 `antigravity-cli`、`antigravity`、`antigravity-ide`。扫描以只读方式打开支持 WAL 的 `conversation_summaries.db`，按需读取轨迹末尾最多 64 KiB。单独的文件、运行标志、修改时间或组名都不足以建立活跃实例或 Swarm 关系。
+`node bin/agent-monitor.js scan agy` 扫描一次，`node bin/agent-monitor.js watch agy` 持续核对。需能从 PATH 调用 [`agy conversations list --limit 0`](https://antigravity.google/docs/cli/conversations.md)。只查询列表中 `active` 的完整 ID。独立 ACP 会话执行时也可能在列表中显示为 `idle`，这类会话通过已有宿主的消息镜像接入。索引来自 `~/.gemini/` 下的 `antigravity-cli`、`antigravity`、`antigravity-ide`。扫描以只读方式打开支持 WAL 的 `conversation_summaries.db`，按需读取轨迹末尾最多 64 KiB。单独的文件、运行标志、修改时间或组名都不足以建立活跃实例或 Swarm 关系。
 
 列表有效且没有活跃会话时返回空数组。命令失败、列表残缺、活跃 ID 缺索引、索引冲突或读取异常时抛错，调用方跳过本次全量对账。可选参数 `scan({ home, executable, dataDirs })` 分别指定 CLI 的 HOME、可执行文件和要查询的索引根目录数组。自定义目录仍需可由列表核实活跃 ID。只有 ACP 宿主能看到的会话使用镜像接入。

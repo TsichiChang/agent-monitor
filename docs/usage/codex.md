@@ -21,7 +21,9 @@
 
 同一线程优先选能收到 `turn/completed` 的镜像报告回合结束。纯 Hook 接入时可选 `Stop`、`SubagentStop`，其他 Hook 可能继续本轮工作。多个来源重复报告完成可能重复触发分类。
 
-`codex exec` 退出时可能跳过尚未完成的异步 `Stop`。此时监控器可通过 `SessionEnd` 确认实例退出。需要单独观察回合完成时，可只为 `SessionStart`、`Stop` 和 `SessionEnd` 省略 `async`，对应命令改用 `hook codex --sync`，将同步上报限制在 50 毫秒内。
+`codex exec` 退出时可能跳过尚未完成的异步 `Stop`。此时监控器可通过 `SessionEnd` 确认实例退出。需要单独观察回合完成时，可为 `SessionStart`、`UserPromptSubmit`、`Stop` 和 `SessionEnd` 省略 `async`，对应命令改用 `hook codex --sync`，将同步上报限制在 50 毫秒内。同步发送 `UserPromptSubmit` 还能让回合开始先于模型采样事件到达。
+
+实测 Codex CLI 0.177.3 的 `exec` 遇到 HTTP 400 时，Hook 只能确认退出。需要区分失败时，已有 app-server 宿主可镜像 `turn/completed`。当原生错误码为 `other` 时，监控显示 `error (unknown)`，错误正文留在宿主。
 
 ## 只读接收已有客户端的 app-server 消息
 
@@ -46,4 +48,4 @@ JSON
 
 `scan` 和 `watch` 的来源 ID 分别包含配置目录绝对路径的摘要。多个配置目录各自对账。首次扫描失败时命令报错退出。监听期间扫描失败时跳过本次全量对账，继续按原间隔重试。已知线程的回合记录暂时不可读时，首次失败会保留上次状态和时间，并用局部快照标记 `turn_boundary`。连续失败期间暂停心跳和快照回放，避免旧状态持续续租。下一次完整扫描成功后恢复上报。
 
-模块导出 `hook(input)`、`createDaemonObserver()` 和异步 `scan({ home })`。隔离测试可把 `home` 指向临时 Codex 目录。每个镜像使用独立的观察器，调用 `observe(input)` 得到增量消息，调用 `snapshots()` 取得重连快照。命令行默认接收完整镜像。宿主只能复制部分请求时，在集成代码中用 `createDaemonObserver({ complete: false })`，快照会省略全量阻塞列表。发送前由共享传输层校验、脱敏并截断摘要。
+模块导出 `hook(input)`、`createDaemonObserver()` 和异步 `scan({ home })`。隔离测试可把 `home` 指向临时 Codex 目录。每个镜像使用独立的观察器，调用 `observe(input)` 得到增量消息，调用 `snapshots()` 取得重连快照。直接使用观察器时，传入 `onCoverageLost: () => connection.sync()`，并让连接的 `snapshots` 回调读取观察器缓存。命令行默认接收完整镜像。宿主只能复制部分请求时，在集成代码中用 `createDaemonObserver({ complete: false })`，快照会省略全量阻塞列表。发送前由共享传输层校验、脱敏并截断摘要。
