@@ -28,7 +28,7 @@
 | MCP 与压缩 | `Elicitation`、`ElicitationResult`、`PreCompact`、`PostCompact` |
 | 子代理与团队 | `SubagentStart`、`SubagentStop`、`TeammateIdle` |
 
-- [`Interrupt`](https://code.claude.com/docs/en/hooks#interrupt) 需要 Claude Code 2.1.335 或更新版本。`claude -p` 进程可能在异步 Hook 送达前退出，验证回合结束时可为 `Stop` 和 `SessionEnd` 省略 `async`。
+- [`Interrupt`](https://code.claude.com/docs/en/hooks#interrupt) 需要 Claude Code 2.1.335 或更新版本。`claude -p` 进程可能在异步 Hook 送达前退出。需要观察完整回合时，为 `SessionStart`、`Stop`、`StopFailure` 和 `SessionEnd` 省略 `async`，并使用 `hook claude --sync`，将同步上报限制在 50 毫秒内。
 - `AskUserQuestion` 和 `ExitPlanMode` 由 `PreToolUse` 记录调用 ID。普通审批缺少 ID 时，用实例、提示 ID、工具名和参数的 SHA-256 摘要关联。只有 `PostToolBatch` 中具有同一提示 ID 且参数唯一匹配的调用可解除该项。重复调用、缺 ID 的 MCP 表单和缺失的手动拒绝事件等待回合结束或中断清理。
 - 只发送展示字段和脱敏后的回复末尾摘录。工具参数只参与本地匹配，命令、工具输出和日志原文均留在本机。
 

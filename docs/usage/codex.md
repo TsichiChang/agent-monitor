@@ -21,6 +21,8 @@
 
 同一线程优先选能收到 `turn/completed` 的镜像报告回合结束。纯 Hook 接入时可选 `Stop`、`SubagentStop`，其他 Hook 可能继续本轮工作。多个来源重复报告完成可能重复触发分类。
 
+`codex exec` 退出时可能跳过尚未完成的异步 `Stop`。此时监控器可通过 `SessionEnd` 确认实例退出。需要单独观察回合完成时，可只为 `SessionStart`、`Stop` 和 `SessionEnd` 省略 `async`，对应命令改用 `hook codex --sync`，将同步上报限制在 50 毫秒内。
+
 ## 只读接收已有客户端的 app-server 消息
 
 将宿主已有的双向 JSON-RPC 流复制到 `node bin/agent-monitor.js mirror codex` 的标准输入，每行一个原始对象。每个进程对应一次 app-server 启动。保留数字和字符串请求 ID 的原始类型。原客户端负责订阅、查询和响应，只转发确实交给人处理的审批请求。下面是可直接回放的例子。

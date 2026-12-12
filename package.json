@@ -8,10 +8,14 @@
   },
   "scripts": {
     "test": "node --test",
-    "prepare": "node scripts/compile-schemas.js"
+    "prepare": "node scripts/compile-schemas.js",
+    "conformance": "node --test test/schema.test.js test/conformance.test.js test/adapter-examples.test.js"
   },
   "dependencies": {
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1"
+  },
+  "bin": {
+    "agent-monitor": "bin/agent-monitor.js"
   }
 }

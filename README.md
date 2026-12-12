@@ -1,0 +1,77 @@
+# Agent Monitor
+
+在本机观察 Claude Code、Codex、Antigravity 和 pi。各端 Adapter 把原生信号送到同一个 Unix socket，Monitor Core 按实例归约，并输出每个 Session 的聚合状态。所有输入、审批和进程管理都留给原客户端。
+
+## 跑通一个回合
+
+在 macOS 或 Linux 安装 Node.js 24 或更新版本。Codex 磁盘扫描和完整测试还需要 Python 3 标准库。在仓库根目录执行以下命令。安装时会把仓库的 JSON Schema 编译为本地校验器，供 Hook 直接使用。
+
+```sh
+npm ci
+node bin/agent-monitor.js serve
+```
+
+在第二个终端进入同一目录，模拟三次 Claude Code 回调。示例仅向本机发送观测事件。
+
+```sh
+for event in UserPromptSubmit Stop SessionEnd; do
+  printf '{"hook_event_name":"%s","session_id":"demo"}\n' "$event" |
+    node bin/agent-monitor.js hook claude
+done
+```
+
+第一个终端每行输出一份完整的 [MonitorSnapshot](schemas/v1/read-model.schema.json)。示例实例为 `claude:demo`，依次进入 `working`、`finished (turn_completed)` 和 `finished (exited)`。用 Ctrl-C 结束监听。只想看会话主态时，可以直接把输出交给 `jq`。
+
+```sh
+node bin/agent-monitor.js serve | jq --unbuffered -c \
+  '.sessions[] | select(.archived == false) | {session_id, aggregated_state, attention_instances}'
+```
+
+## 接入真实客户端
+
+| 客户端 | 实时信号 | 启动时已有的会话 |
+| --- | --- | --- |
+| [Claude Code](docs/usage/claude.md) | Settings Hooks | `scan claude` 或 `watch claude`，读取 `claude agents --json --all` |
+| [Codex](docs/usage/codex.md) | Hooks 或已有宿主转发的 app-server 消息 | `scan codex` 或 `watch codex`，核对系统写锁和线程记录 |
+| [Antigravity](docs/usage/agy.md) | Hooks、CLI 状态栏或已有宿主转发的 ACP 消息 | `scan agy` 或 `watch agy`，按活跃列表核对会话库 |
+| [pi](docs/usage/pi.md) | 在 pi 中加载只读 Extension | 从扩展内存发送快照，断线后自动重连 |
+
+- 在 Hook 配置中使用 Node 和脚本的绝对路径。用 `node -p process.execPath` 确认 Node 路径。`hook` 和 `statusline` 读取单次标准输入，观测端离线时直接退出。`AGENT_MONITOR_DISABLED=1` 可临时停用 Adapter。
+- Claude 和 Codex 的异步 Hook 默认预算为 200 毫秒。`claude -p` 和 `codex exec` 可能在异步回调前退出。需要观察完整回合时，在 `SessionStart`、`Stop`、`SessionEnd` 的宿主配置中移除 `async`，并在对应命令末尾加 `--sync`，例如 `node bin/agent-monitor.js hook codex --sync`。同步回调和 agy 的预算为 50 毫秒，超时丢弃本次上报。
+- `scan` 执行一次。`watch` 首次接入后每 5 秒重新扫描一次。二者都需要在独立终端或启动脚本中显式运行。例如 `node bin/agent-monitor.js watch codex`。
+- `mirror codex` 和 `mirror agy` 从标准输入读取宿主转发的双向 JSON-RPC 消息副本，每行一个对象。原客户端继续处理原始流和审批。同一实例选一个来源报告回合起止，其他来源用于补充缺失信号。
+- 纯 Hook 从下一条可见事件开始观察。来源只能推测时，查看实例的 `confidence` 和 `blind_spots`。例如 Codex 的 `PermissionRequest` 也可能由其他 Hook 自动处理，单独看到它会保留原状态。
+
+## 选择传输路径
+
+所有进程使用同一用户、同一条路径。显式指定 `AGENT_MONITOR_SOCKET` 时用独立目录中的绝对路径。默认依次选用 `$XDG_RUNTIME_DIR/agent-monitor/ingest.sock` 和 `$HOME/.agent-monitor/ingest.sock`。目录权限为 `0700`，socket 为 `0600`。入口单向接收 UTF-8 NDJSON，单帧含换行最多 64 KiB。状态只保存在内存中。
+
+## 在应用中读取状态
+
+命令行默认按客户端的明确事件判断回合结果。嵌入应用时，可以给 [MonitorCore](src/core.js) 传入自己的 `classify(excerpt, context)`，返回 `waiting_input` 或 `finished`，也可返回 Promise。只有实时回合结束并附带摘录时才调用。默认 5 秒超时，判定失败时按正常回合完成处理。
+
+下面的例子在仓库根目录下用 ES 模块运行。每个 socket 同时只运行一个监听器。`tick()` 驱动探活、分类超时和会话归档，`core.snapshot()` 返回独立的规范快照。读取活跃会话时筛选 `archived === false`。
+
+```js
+import { MonitorCore } from './src/core.js'
+import { probeProcess } from './src/process.js'
+import { listen } from './src/transport.js'
+
+const core = new MonitorCore({ probe: probeProcess })
+const endpoint = await listen(core)
+const timer = setInterval(() => core.tick(), 100)
+process.once('SIGINT', async () => {
+  clearInterval(timer)
+  await endpoint.close()
+  console.log(core.snapshot())
+})
+```
+
+## 验证实现
+
+```sh
+npm test
+npm run conformance
+```
+
+[主规范](docs/spec/README.md)定义六态、拓扑、探活和传输。[四端映射](docs/spec/adapters/README.md)说明各来源的能力与盲区。[一致性向量](conformance/v1/README.md)使用虚拟时钟、探活结果和分类结果验证行为。测试默认使用本地输入和临时 socket。
