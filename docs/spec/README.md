@@ -34,7 +34,7 @@
 
 - [Claude Code（`claude`）](./adapters/claude.md)
 - [OpenAI Codex CLI（`codex`）](./adapters/codex.md)
-- `docs/spec/adapters/agy.md`（Google Antigravity，`agy`）
+- [Google Antigravity（`agy`）](./adapters/agy.md)
 - `docs/spec/adapters/pi.md`（pi coding agent，`pi`）
 
 ## 4. 机器可校验交付物
