@@ -16,7 +16,7 @@ function forget(instance, ...maps) {
   }
 }
 
-export function createAcpObserver({ scope, complete = true } = {}) {
+export function createAcpObserver({ scope, complete = true, onCoverageLost } = {}) {
   function sessionId(raw) {
     if (hasText(raw)) return instanceId(scope ? `acp:${scope}:${raw}` : raw)
   }
@@ -129,7 +129,9 @@ export function createAcpObserver({ scope, complete = true } = {}) {
           default: return snapshot('idle')
         }
     }
-    if ((state === null || state?.state === 'unknown') && !pendingFor(child).length) latest.delete(child)
+    if ((state === null || state?.state === 'unknown') && !pendingFor(child).length && latest.delete(child)) {
+      onCoverageLost?.()
+    }
     if (newLink) {
       if (latest.has(child)) latest.get(child).payload.topology = link
       return [{ type: 'topology.linked', instance_id: child, payload: link }]

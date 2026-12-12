@@ -1,7 +1,6 @@
-export function text(value, max = Infinity) {
-  return typeof value === 'string' && value.trim() && Buffer.byteLength(value) <= max
-    ? value : undefined
-}
+import { text } from '../text.js'
+
+export { text }
 
 export function instance(id) {
   if (text(id, 250)) return 'codex:' + id

@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process'
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
+import { profileDirectory } from '../profile.js'
 import { errorKind, instanceId } from './common.js'
 
 const run = promisify(execFile)
@@ -111,7 +111,7 @@ function snapshot(root, row, started) {
   }
 }
 
-export async function scanActive({ home = homedir(), executable = 'agy', dataDirs } = {}) {
+export async function scanActive({ home = profileDirectory('agy'), executable = 'agy', dataDirs } = {}) {
   const started = new Date().toISOString()
   const ids = await activeConversations(home, executable)
   if (!ids.length) return []

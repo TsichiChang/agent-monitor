@@ -1,12 +1,12 @@
 import { execFile } from 'node:child_process'
 import { constants, existsSync } from 'node:fs'
 import { open } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { fingerprint } from '../../process.js'
+import { profileDirectory } from '../profile.js'
 import { instance, internal, threadDetails, timestamp, turnState } from './common.js'
 
 // Use Python's fcntl binding to inspect all writers with read-only kernel queries.
@@ -146,7 +146,7 @@ function diskSnapshot(row, turn, pid, scannedAt, lifecycle = 'alive') {
   }
 }
 
-export async function scan({ home = process.env.CODEX_HOME || join(homedir(), '.codex') } = {}) {
+export async function scan({ home = profileDirectory('codex') } = {}) {
   const scannedAt = new Date().toISOString()
   const writers = await activeWriters(home)
   const state = database(join(home, 'state_5.sqlite'))
@@ -174,8 +174,14 @@ export async function scan({ home = process.env.CODEX_HOME || join(homedir(), '.
     for (const [id, pid] of writers) {
       const row = readThread(id)
       if (!row) continue
-      const turn = await latestTurn(row, latest)
-      messages.push(diskSnapshot(row, turn, pid, scannedAt))
+      let turn
+      try {
+        turn = await latestTurn(row, latest)
+        messages.push(diskSnapshot(row, turn, pid, scannedAt))
+      } catch (error) {
+        error.unreadableTurn = instance(id)
+        throw error
+      }
       // A closed edge contributes only errors still relevant to this turn.
       if (!['inProgress', 'failed'].includes(turn.status) || !turn.started_at) continue
       for (const { child_thread_id } of children.all(id, turn.started_at)) {

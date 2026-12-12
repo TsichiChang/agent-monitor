@@ -6,6 +6,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { createConnection, createServer } from 'node:net'
 import { dirname, relative } from 'node:path'
 import { promisify } from 'node:util'
+import { hook as agyHook } from '../src/adapters/agy.js'
 import { validFrame } from '../src/schema.js'
 import { createPersistent, listen, sendOnce, socketPath } from '../src/transport.js'
 
@@ -213,6 +214,24 @@ test('A hook sends one-way valid frames with native time, unique IDs and redacte
   assert.notEqual(frames[0].event_id, frames[1].event_id)
   assert.deepEqual(frames[1].payload, { activity_summary: 'Bearer [REDACTED]' })
   assert.deepEqual(core.errors, [])
+})
+
+test('ephemeral question Hooks share an opaque source only within the matching call and session', async t => {
+  const { core, path } = await endpointFor(t)
+  const send = (conversationId, hookEventName, id, name = 'ask_question') =>
+    sendOnce(hook, agyHook({ conversationId, hookEventName, toolCall: { name, id } }), { path, timeoutMs: 200 })
+  await send('one', 'PreToolUse', 'PRIVATE-x')
+  await send('one', 'PostToolUse', 'PRIVATE-x')
+  await send('one', 'PreToolUse', 'PRIVATE-y')
+  await send('two', 'PreToolUse', 'PRIVATE-x')
+  await send('one', 'PostToolUse', 'PRIVATE-x', 'read')
+  await t.waitFor(() => assert.equal(core.ended.length, 5))
+  const frames = readFrames(core)
+  assert.doesNotMatch(JSON.stringify(frames), /PRIVATE/)
+  const [start, end, other, separate, tool] = frames.map(f => f.adapter_id)
+  assert.equal(start, end)
+  assert.equal(new Set([start, other, separate, tool]).size, 4)
+  assert.equal(tool, hook.adapter_id)
 })
 
 test('A hook never opens a persistent lease for supplied connection messages', async t => {

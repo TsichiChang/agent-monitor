@@ -1,3 +1,4 @@
+import { hash } from 'node:crypto'
 import { errorKind, hasText, instanceId } from './agy/common.js'
 
 const hookGaps = [
@@ -30,13 +31,17 @@ export function hook(input) {
     case 'PostToolUse': {
       const name = input.toolCall?.name
       if (!hasText(name)) return []
-      if (input.hookEventName === 'PreToolUse' && name === 'ask_question') {
-        return emit('state.snapshot', {
-          primary_state: 'waiting_input', reason: 'user_question', lifecycle: 'alive',
-          confidence: 'inferred', blind_spots: [...hookGaps],
-        })
+      if (name !== 'ask_question') return emit('turn.activity', { tool_name: name })
+      const { id } = input.toolCall
+      const sourceScope = hasText(id) || Number.isSafeInteger(id)
+        ? hash('sha256', JSON.stringify([instance_id, id])).slice(0, 16) : 'question'
+      if (input.hookEventName === 'PostToolUse') {
+        return [{ type: 'turn.activity', instance_id, sourceScope, payload: { tool_name: name } }]
       }
-      return emit('turn.activity', { tool_name: name })
+      return [{ type: 'state.snapshot', instance_id, sourceScope, payload: {
+        primary_state: 'waiting_input', reason: 'user_question', lifecycle: 'alive',
+        confidence: 'inferred', blind_spots: [...hookGaps],
+      } }]
     }
     case 'Stop': {
       const { terminationReason, error } = input

@@ -47,6 +47,9 @@ export async function sendOnce(source, messages, { path = socketPath(), timeoutM
   const remaining = () => Math.max(0, Math.floor(deadline - performance.now()))
   let socket
   try {
+    // A stateless Hook can identify its request across calls using only the source ID.
+    const scope = messages[0]?.sourceScope
+    if (source?.source_kind === 'hook' && scope) source = { ...source, adapter_id: source.adapter_id + '-' + scope }
     const batch = messages.some(message => message?.type === 'adapter.sync_start')
     let lines = ''
     for (const message of messages) {
@@ -71,6 +74,7 @@ export async function sendOnce(source, messages, { path = socketPath(), timeoutM
 
 export function createPersistent(source, {
   path = socketPath(), snapshots = () => [], defaultBlindSpots, heartbeatMs = 10000,
+  canHeartbeat = () => true,
 } = {}) {
   if (!canSend(path)) return { send() {}, sync() {}, async close() {} }
   const epoch = randomUUID()
@@ -181,7 +185,7 @@ export function createPersistent(source, {
       if (!initial) start('reconnect')
       const interval_ms = Math.max(1000, Math.trunc(heartbeatMs))
       heartbeat = setInterval(() => {
-        if (socket.writableNeedDrain) return
+        if (socket.writableNeedDrain || !canHeartbeat()) return
         const payload = { interval_ms, dropped_count: dropped }
         if (send({ type: 'adapter.heartbeat', payload })) dropped = 0
       }, interval_ms).unref()

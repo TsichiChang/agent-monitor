@@ -60,6 +60,15 @@ test('Monitor Core isolates invalid frames and exposes independent canonical sna
   })
 })
 
+test('an unrepresentable leap second is dropped and the next frame on the same stream is accepted', () => {
+  const { core, send, sessions, instance } = monitor()
+  send('turn.started', {}, { occurred_at: '2016-12-31T23:59:60Z' })
+  assert.deepEqual(core.diagnostics, { invalid_frame_dropped: 1 })
+  assert.deepEqual(sessions(), [])
+  send('turn.started')
+  assert.equal(instance().reason, 'running')
+})
+
 test('the active turn emits one change per state transition and keeps activity separate', () => {
   const changes = []
   const { send, instance, advance, core } = monitor({
@@ -158,6 +167,102 @@ test('parallel named blockers and one anonymous slot resolve independently in re
   send('turn.activity')
   assert.deepEqual(ids(), [])
   assert.equal(instance().reason, 'running')
+})
+
+test('parallel inferred Hook questions survive unrelated tools until each matching call returns', () => {
+  const { send, instance, advance } = monitor()
+  const hook = adapter_id => ({ adapter_id, source_kind: 'hook' })
+  const question = {
+    primary_state: 'waiting_input', reason: 'user_question', lifecycle: 'alive',
+    confidence: 'inferred', blind_spots: ['user_question'],
+  }
+  send('state.snapshot', question, hook('first'), 'pre-1')
+  advance(100)
+  send('turn.activity', { tool_name: 'read' }, hook('tools'), 'read')
+  assert.partialDeepStrictEqual(instance(), { ...question, pending_blockers: [] })
+
+  advance(100)
+  send('state.snapshot', question, hook('second'), 'pre-2')
+  advance(100)
+  send('turn.activity', { tool_name: 'ask_question' }, hook('first'), 'post-1')
+  assert.partialDeepStrictEqual(instance(), { ...question, pending_blockers: [] })
+  advance(100)
+  send('turn.activity', { tool_name: 'ask_question' }, hook('second'), 'post-2')
+  assert.equal(instance().reason, 'running')
+  assert.equal(instance().confidence, 'authoritative')
+})
+
+test('turn outcomes, restart and stale recovery clear unanswered Hook hints', () => {
+  for (const [type, payload] of [
+    ['turn.ended', {}], ['turn.interrupted', {}], ['error.occurred', { kind: 'api_error' }],
+    ['instance.ended', { reason: 'exited' }], ['turn.started', {}],
+    ['state.snapshot', { primary_state: 'stale', reason: 'process_lost', lifecycle: 'alive' }],
+    ['state.snapshot', { primary_state: 'idle', lifecycle: 'alive', confidence: 'inferred' }],
+  ]) {
+    const { send, instance, advance } = monitor()
+    send('state.snapshot', {
+      primary_state: 'waiting_input', reason: 'user_question', lifecycle: 'alive', confidence: 'inferred',
+    }, { source_kind: 'hook', adapter_id: 'lost-question' })
+    advance(100)
+    send(type, payload)
+    if (type === 'instance.ended') send('instance.started')
+    advance(100)
+    send('turn.activity', { tool_name: 'read' })
+    assert.equal(instance().primary_state, 'working', type)
+  }
+})
+
+test('an explicit approval takes priority and resolving it restores a still-open Hook question', () => {
+  const { send, advance, instance } = monitor()
+  const question = { source_kind: 'hook', adapter_id: 'question' }
+  send('state.snapshot', {
+    primary_state: 'waiting_input', reason: 'user_question', lifecycle: 'alive',
+    confidence: 'inferred', blind_spots: ['user_question'],
+  }, question)
+  advance(100)
+  send('hitl.requested', { kind: 'permission_approval', blocker_id: 'edit' })
+  assert.equal(instance().reason, 'permission_approval')
+  send('hitl.resolved', { blocker_id: 'edit' })
+  assert.partialDeepStrictEqual(instance(), {
+    reason: 'user_question', confidence: 'inferred', pending_blockers: [], blind_spots: ['user_question'],
+  })
+  advance(100)
+  send('turn.activity', {}, question)
+  assert.equal(instance().reason, 'running')
+})
+
+test('an inferred question cannot obscure a named approval or carry over to a new turn', () => {
+  const { send, advance, instance } = monitor()
+  const blocker = { kind: 'permission_approval', blocker_id: 'edit' }
+  send('hitl.requested', blocker)
+  advance(100)
+  send('state.snapshot', {
+    primary_state: 'waiting_input', reason: 'user_question', lifecycle: 'alive', confidence: 'inferred',
+  }, { source_kind: 'hook', adapter_id: 'question' })
+  assert.partialDeepStrictEqual(instance(), {
+    reason: 'permission_approval', confidence: 'authoritative', pending_blockers: [blocker],
+  })
+  advance(100)
+  send('turn.started')
+  assert.equal(instance().reason, 'permission_approval')
+  send('hitl.resolved', { blocker_id: 'edit' })
+  assert.equal(instance().reason, 'running')
+})
+
+test('a coarse working snapshot keeps an inferred question until the source confirms progress', () => {
+  const { send, advance, instance } = monitor()
+  send('state.snapshot', {
+    primary_state: 'waiting_input', reason: 'user_question', lifecycle: 'alive',
+    confidence: 'inferred', blind_spots: ['user_question'],
+  }, { source_kind: 'hook', adapter_id: 'q' })
+  advance(100)
+  send('state.snapshot', {
+    primary_state: 'working', lifecycle: 'alive', confidence: 'inferred', blind_spots: ['user_question'],
+  }, { adapter_id: 'status', source_kind: 'poller' })
+  assert.equal(instance().reason, 'user_question')
+  advance(100)
+  send('state.snapshot', { primary_state: 'working', lifecycle: 'alive', pending_blockers: [] })
+  assert.equal(instance().primary_state, 'working')
 })
 
 test('background wait replaces remaining tasks and only ends with the last awaited task', () => {
@@ -515,6 +620,30 @@ test('only a verified exclusive fingerprint survives lease expiry and shared dea
   assert.equal(instance().reason, 'process_lost')
 })
 
+test('a resumed Hook drops a confirmed dead process while keeping other useful fingerprints', () => {
+  const { send, advance, instance } = monitor({ probe: p => p.pid !== 42, probeIntervalMs: 10 })
+  const old = { pid: 42, started_at: iso(-1000) }
+  const fresh = { pid: 43, started_at: iso(5) }
+  const hook = { adapter_id: 'claude-hook', source_kind: 'hook', harness: 'claude' }
+  const scan = { adapter_id: 'claude-scan', source_kind: 'poller', harness: 'claude' }
+  const working = { primary_state: 'working', lifecycle: 'alive', process: old }
+  send('state.snapshot', working, scan)
+  advance(100)
+  assert.equal(instance().reason, 'process_lost')
+  send('instance.started', {}, hook, 'resume')
+  send('turn.started', {}, hook, 'new-turn')
+  send('state.snapshot', working, { ...scan, occurred_at: iso(0) }, 'late')
+  advance(100)
+  assert.equal(instance().reason, 'running')
+  assert.equal(instance().process, null)
+
+  send('state.snapshot', { ...working, process: fresh }, scan)
+  advance(100)
+  send('turn.started', {}, hook, 'another-turn')
+  advance(100)
+  assert.deepEqual(instance().process, fresh)
+})
+
 test('session retention starts at the last active member and resets on crash evidence and resume', () => {
   const { send, sessions, advance, core } = monitor({ endedRetentionMs: 40, staleRetentionMs: 80 })
   const session = () => sessions()[0]
@@ -590,6 +719,29 @@ test('a partial or incomplete sync keeps missing instances and a full sync respe
   assert.equal(instance().reason, 'running')
 })
 
+test('a live Hook protects a scanner binding for this batch only and old data cannot hide later loss', () => {
+  const { send, advance, instance } = monitor()
+  const scan = { adapter_id: 'scan', source_kind: 'poller' }
+  const hook = { adapter_id: 'hook', source_kind: 'hook' }
+  const batch = { sync_id: 'first', scope: 'full', reason: 'resync' }
+  const working = { primary_state: 'working', lifecycle: 'alive' }
+  send('adapter.hello', { connection_mode: 'persistent', adapter_epoch: 'polling' }, scan)
+  send('state.snapshot', working, scan)
+  advance(100)
+  send('adapter.sync_start', batch, scan)
+  send('hitl.requested', { kind: 'permission_approval', blocker_id: 'edit' }, hook, 'live')
+  send('adapter.sync_end', { ...batch, snapshot_count: 0 }, scan)
+  assert.equal(instance().reason, 'permission_approval')
+
+  advance(100)
+  const next = { ...batch, sync_id: 'second' }
+  send('adapter.sync_start', next, scan)
+  send('turn.activity', {}, { ...hook, occurred_at: iso(0) }, 'late')
+  send('state.snapshot', { ...working, sync_id: 'cold' }, { occurred_at: iso(0) }, 'replay')
+  send('adapter.sync_end', { ...next, snapshot_count: 0 }, scan)
+  assert.equal(instance().reason, 'process_lost')
+})
+
 test('a replay reconnects liveness during grace even when its coarse state is guarded', () => {
   const { send, core, instance, advance } = monitor()
   const hello = adapter_epoch => send('adapter.hello', { connection_mode: 'persistent', adapter_epoch })
@@ -603,6 +755,26 @@ test('a replay reconnects liveness during grace even when its coarse state is gu
   assert.equal(instance().reason, 'turn_completed')
   advance(25_000)
   assert.equal(instance().reason, 'heartbeat_timeout')
+})
+
+test('a new epoch can restore stale state from the last native instant, preserving the time boundary', () => {
+  const { send, instance, advance } = monitor({ leaseMs: 100 })
+  const hello = adapter_epoch => send('adapter.hello', { connection_mode: 'persistent', adapter_epoch }, { seq: 1 })
+  hello('first')
+  const blocker = { kind: 'user_question', blocker_id: 'q' }
+  send('hitl.requested', blocker, { seq: 2 })
+  advance(100)
+  assert.equal(instance().reason, 'heartbeat_timeout')
+
+  hello('second')
+  const snapshot = { sync_id: 'recovery', primary_state: 'waiting_input', reason: 'user_question',
+    lifecycle: 'alive', pending_blockers: [blocker] }
+  send('state.snapshot', snapshot, { seq: 2, occurred_at: iso(-1) })
+  assert.equal(instance().primary_state, 'stale')
+  send('state.snapshot', snapshot, { seq: 3, occurred_at: iso(0) })
+  assert.equal(instance().reason, 'user_question')
+  assert.deepEqual(instance().pending_blockers, [blocker])
+  assert.equal(instance().state_since, iso(100))
 })
 
 test('a stale transition cancels the current classifier and retains the lost observation', async () => {
@@ -648,6 +820,21 @@ test('an active error lasts until proof of progress, interruption, or exit', () 
   send('error.occurred', { kind: 'api_error' })
   send('hitl.requested', { kind: 'user_question' })
   assert.equal(instance().reason, 'user_question')
+})
+
+test('a repeated instance start only backfills metadata on a live error', () => {
+  const { send, advance, instance } = monitor()
+  send('instance.started', { metadata: { title: 'original' } })
+  send('error.occurred', { kind: 'api_error', error_message: 'offline' })
+  advance(100)
+  send('instance.started', { metadata: { title: 'duplicate', cwd: '/repo' } })
+  assert.partialDeepStrictEqual(instance(), {
+    primary_state: 'error', reason: 'api_error', lifecycle: 'alive', error_message: 'offline',
+    state_since: iso(0), metadata: { title: 'original', cwd: '/repo' },
+  })
+  send('turn.started')
+  assert.equal(instance().reason, 'running')
+  assert.equal(instance().error_message, undefined)
 })
 
 test('concurrent retry and wait completions preserve outstanding named approvals', () => {

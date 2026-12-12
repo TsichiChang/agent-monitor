@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process'
 import { open, readdir, readFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import { fingerprint as identifyProcess } from '../../process.js'
+import { profileDirectory } from '../profile.js'
 import { identifier, internalAgent, text } from './fields.js'
 
 function observedState({ status, state, waitingFor }) {
@@ -174,7 +174,7 @@ let previous
 
 export async function scan({
   command = 'claude', now = Date.now, fingerprint = identifyProcess,
-  configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'),
+  configDir = profileDirectory('claude'),
 } = {}) {
   const started = now()
   let result
