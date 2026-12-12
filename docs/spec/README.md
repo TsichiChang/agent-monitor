@@ -33,7 +33,7 @@
 各端的信号映射、标识、探活与观测盲区见[分端规范索引](./adapters/README.md)。
 
 - [Claude Code（`claude`）](./adapters/claude.md)
-- `docs/spec/adapters/codex.md`（OpenAI Codex CLI，`codex`）
+- [OpenAI Codex CLI（`codex`）](./adapters/codex.md)
 - `docs/spec/adapters/agy.md`（Google Antigravity，`agy`）
 - `docs/spec/adapters/pi.md`（pi coding agent，`pi`）
 
