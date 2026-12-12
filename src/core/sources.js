@@ -7,14 +7,11 @@ const phases = {
   'instance.ended': 6, 'error.occurred': 6,
 }
 
-export function inOrder(node, frame, { connection, replay }) {
+export function inOrder(node, frame, { stream, replay }) {
   const { adapter_id, type, seq } = frame
   const time = Date.parse(frame.occurred_at)
   const last = node.order
-  const epoch = connection?.epoch
-  // Separate Hook processes can finish in either order. Arbitrate their concurrent
-  // events by phase even though they share a stable Adapter ID.
-  const same = last?.adapter_id === adapter_id && last.epoch === epoch && frame.source_kind !== 'hook'
+  const same = last?.adapter_id === adapter_id && last.stream === stream
   const tier = authority[frame.source_kind]
   const phase = phases[type] ?? 3
   const turn = frame.payload.turn_id
@@ -31,7 +28,7 @@ export function inOrder(node, frame, { connection, replay }) {
       if (differentTurn ? delta < 0 : phase < last.phase) return false
     }
   }
-  node.order = { adapter_id, epoch, tier, phase, turn, time: Math.max(last?.time ?? time, time) }
+  node.order = { adapter_id, stream, tier, phase, turn, time: Math.max(last?.time ?? time, time) }
   return true
 }
 
@@ -76,7 +73,8 @@ export class Sources {
     if (connection) connection.expires = now + this.#leaseMs
     const batch = this.#batches.get(id)
     const replay = type === 'state.snapshot' && (payload.sync_id || batch?.adapter_id === adapter_id)
-    return { connection, batch, replay }
+    // A persistent stream spans reconnects. A Hook's ordered batch ends with its socket.
+    return { connection, batch, replay, stream: connection?.epoch ?? id }
   }
 
   observe(node, { adapter_id, payload }, { connection, batch, replay }) {
