@@ -1,0 +1,45 @@
+# 接入 Codex
+
+在仓库根目录执行 `npm ci`，再用 Node.js 24 或更高版本运行 `node bin/agent-monitor.js serve`。在同一用户下按需接入以下来源。每个线程统一使用 `codex:<完整线程 ID>`，直接父节点以派生记录为准。
+
+## 转发命令 Hook
+
+在受信任的 Codex `hooks.json` 中合并需要的事件。用 `command -v node` 和仓库绝对路径替换示例中的两处路径。按 Codex 的提示核对并信任命令。
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "async": true, "command": "/opt/homebrew/bin/node /absolute/path/agent-monitor/bin/agent-monitor.js hook codex" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "async": true, "command": "/opt/homebrew/bin/node /absolute/path/agent-monitor/bin/agent-monitor.js hook codex" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "async": true, "command": "/opt/homebrew/bin/node /absolute/path/agent-monitor/bin/agent-monitor.js hook codex" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "async": true, "command": "/opt/homebrew/bin/node /absolute/path/agent-monitor/bin/agent-monitor.js hook codex" }] }]
+  }
+}
+```
+
+按同一格式可增加 `SubagentStart`、`SubagentStop`、`Interrupt`、`PreToolUse`、`PostToolUse`、`PreModelRequest`、`PostModelRequest`、`PreCompact`、`PostCompact`。命令从标准输入读取单个原生 JSON 对象。旧版 `notify` 的 `agent-turn-complete` 可由宿主转到相同的标准输入。Hook 保留原有审批决定，单独的 `PermissionRequest` 可能由 Guardian 自动处理。采样失败只代表一次尝试。
+
+同一线程优先选能收到 `turn/completed` 的镜像报告回合结束。纯 Hook 接入时可选 `Stop`、`SubagentStop`，其他 Hook 可能继续本轮工作。多个来源重复报告完成可能重复触发分类。
+
+## 只读接收已有客户端的 app-server 消息
+
+将宿主已有的双向 JSON-RPC 流复制到 `node bin/agent-monitor.js mirror codex` 的标准输入，每行一个原始对象。每个进程对应一次 app-server 启动。保留数字和字符串请求 ID 的原始类型。原客户端负责订阅、查询和响应，只转发确实交给人处理的审批请求。下面是可直接回放的例子。
+
+```sh
+node bin/agent-monitor.js mirror codex <<'JSON'
+{"method":"thread/status/changed","params":{"threadId":"demo","status":{"type":"active","activeFlags":["waitingOnUserInput"]}}}
+{"method":"item/tool/requestUserInput","id":0,"params":{"threadId":"demo","turnId":"t","itemId":"ask","isBlocking":false,"questions":[]}}
+{"method":"serverRequest/resolved","params":{"threadId":"demo","requestId":0}}
+{"method":"thread/closed","params":{"threadId":"demo"}}
+JSON
+```
+
+中途接入时，宿主可按 `thread/loaded/list` 的分页结果提供每个驻留线程的 `thread/read` 响应。需要区分最近回合结果时，同时复制 `thread/turns/list` 的首屏降序请求及响应，推荐 `limit: 1`、`itemsView: "notLoaded"`。仅收到等待标记时，快照保留未知项。明确阻塞由 `serverRequest/resolved` 按线程和请求 ID 逐项解除。收齐当前状态后重连会回放驻留快照。避免保存原始镜像日志，原始消息可能包含对话、工具参数和输出。
+
+## 读取磁盘中的活跃会话
+
+运行 `node bin/agent-monitor.js scan codex` 执行一次扫描，或用 `node bin/agent-monitor.js watch codex` 持续核对。默认目录为 `$CODEX_HOME` 或 `~/.codex`。扫描依赖 Python 3 标准库。macOS 使用 `F_GETLK` 查询独占写锁，Linux 通过 `/proc/locks` 匹配设备和 inode。macOS 的 flock 查询返回 PID -1，因此省略进程指纹。
+
+扫描只读打开 `state_5.sqlite` 和可用的 `thread_history_1.sqlite`，从投影记录的字节位置补读当前 Rollout。历史文件和父边本身只提供上下文。锁消失后，下次完整扫描由 Monitor Core 核对其他活源。缺少写锁目录、主库或活跃线程的回合证据时，扫描报错并跳过本次全量对账。磁盘来源无法确认实时审批、提问或重试，后台任务也需要独立的等待证据。
+
+模块导出 `hook(input)`、`createDaemonObserver()` 和异步 `scan({ home })`。隔离测试可把 `home` 指向临时 Codex 目录。每个镜像使用独立的观察器，调用 `observe(input)` 得到增量消息，调用 `snapshots()` 取得重连快照。命令行默认接收完整镜像。宿主只能复制部分请求时，在集成代码中用 `createDaemonObserver({ complete: false })`，快照会省略全量阻塞列表。发送前由共享传输层校验、脱敏并截断摘要。

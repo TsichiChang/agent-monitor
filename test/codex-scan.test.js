@@ -1,0 +1,283 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import test from 'node:test'
+import * as codex from '../src/adapters/codex.js'
+import { readFrame } from '../src/schema.js'
+import { encodeFrame } from '../src/wire.js'
+
+function fixture(t) {
+  const home = mkdtempSync(join(tmpdir(), 'codex-writers-'))
+  const locks = join(home, 'thread-writer-locks')
+  mkdirSync(locks)
+  const state = new DatabaseSync(join(home, 'state_5.sqlite'))
+  state.exec(`
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, source TEXT, thread_source TEXT,
+      cwd TEXT, model TEXT, cli_version TEXT, updated_at INTEGER, history_mode TEXT, preview TEXT);
+    CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT);
+  `)
+  t.after(() => {
+    if (state.isOpen) state.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+  return { home, locks, state }
+}
+
+// Exercise the OS boundary with real flock owners in an isolated CODEX_HOME.
+async function hold(t, locks, ...ids) {
+  const writer = spawn('python3', ['-I', '-S', '-c', `
+import fcntl, sys
+handles = []
+for name in sys.argv[1:]:
+  f = open(name + '.lock', 'w')
+  handles.append(f)
+  if name != 'opened':
+    fcntl.flock(f, fcntl.LOCK_SH if name == 'shared' else fcntl.LOCK_EX)
+print('ready', flush=True)
+sys.stdin.read()
+`, ...ids], { cwd: locks })
+  const closed = once(writer, 'close')
+  const release = async () => {
+    writer.stdin.end()
+    await closed
+  }
+  t.after(release)
+  await Promise.race([once(writer.stdout, 'data'), closed.then(([code]) => assert.fail('lock owner exited: ' + code))])
+  return release
+}
+
+async function scan(home) {
+  const messages = await codex.scan({ home })
+  return messages.map((message, index) => {
+    assert.equal(message.type, 'state.snapshot')
+    const data = encodeFrame({
+      protocol_version: '1.0', harness: 'codex', adapter_id: 'codex-scan', source_kind: 'poller',
+      event_id: String(index), ...message
+    })
+    assert.ok(data)
+    assert.ok(readFrame(JSON.parse(data)).frame)
+    return message
+  }).sort((a, b) => a.instance_id.localeCompare(b.instance_id))
+}
+
+test('Missing lock or state data aborts a scan, while a successful empty scan leaves no files', async t => {
+  const { home, locks, state } = fixture(t)
+  state.close()
+  await assert.rejects(scan(join(home, 'missing')))
+  writeFileSync(join(locks, 'orphan.lock'), '')
+  await hold(t, locks, 'opened', 'shared', '.coordination')
+  const files = readdirSync(home)
+  assert.deepEqual(await scan(home), [])
+  assert.deepEqual(readdirSync(home), files)
+  rmSync(join(home, 'state_5.sqlite'))
+  await assert.rejects(scan(home))
+  assert.deepEqual(readdirSync(home), ['thread-writer-locks'])
+})
+
+function addThread(state, id, path = null, source = 'cli', mode = 'paginated') {
+  state.prepare(`INSERT INTO threads VALUES (?, ?, ?, NULL, '/repo', 'model', '0.177.3',
+    1700000000, ?, 'private')`).run(id, path, source, mode)
+}
+
+function history(home) {
+  const db = new DatabaseSync(join(home, 'thread_history_1.sqlite'))
+  db.exec(`
+    CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER, status TEXT,
+      error_json TEXT, started_at INTEGER, completed_at INTEGER);
+  `)
+  return db
+}
+
+test('Exclusive writer locks select the latest live turns, skip maintenance and disappear on release', async t => {
+  const { home, locks, state } = fixture(t)
+  const turns = history(home)
+  for (const id of ['root', 'child', 'old', 'shared', 'opened', 'orphan']) {
+    addThread(state, id)
+    turns.prepare(`INSERT INTO thread_turns VALUES (?, 'current', 2, 'inProgress', NULL, 1700000002, NULL)`).run(id)
+  }
+  addThread(state, 'internal', null, '{"subagent":{"other":"guardian"}}')
+  turns.exec(`INSERT INTO thread_turns VALUES ('root', 'previous', 1, 'completed', NULL, 1700000000, 1700000001)`)
+  turns.close()
+  state.exec(`INSERT INTO thread_spawn_edges VALUES ('root', 'child', 'open'), ('root', 'old', 'open')`)
+  writeFileSync(join(locks, 'orphan.lock'), '')
+  const release = await hold(t, locks, 'root', 'child', 'opened', 'shared', 'internal', '.coordination')
+  const active = await scan(home)
+  assert.deepEqual(active.map(m => m.instance_id), ['codex:child', 'codex:root'])
+  const [child, root] = active
+  assert.equal(root.occurred_at, '2023-11-14T22:13:22.000Z')
+  assert.equal(root.payload.primary_state, 'working')
+  assert.equal(root.payload.confidence, 'inferred')
+  assert.equal(root.payload.lifecycle, 'alive')
+  assert.equal(root.payload.pending_blockers, undefined)
+  for (const spot of ['approval_state', 'user_question', 'transient_retry', 'background_tasks']) {
+    assert.ok(root.payload.blind_spots.includes(spot))
+  }
+  assert.deepEqual(root.payload.metadata, { cwd: '/repo', model: 'model', harness_version: '0.177.3' })
+  assert.equal(child.payload.topology.parent_instance_id, 'codex:root')
+  assert.equal(child.payload.topology.link_confidence, 'explicit')
+  assert.doesNotMatch(JSON.stringify(active), /private/)
+  await release()
+  assert.deepEqual(await scan(home), [])
+})
+
+test('Projected completions, failures and historical interruptions remain alive under the writer lock', async t => {
+  const { home, locks, state } = fixture(t)
+  const turns = history(home)
+  const ids = ['completed', 'failed', 'interrupted']
+  for (const id of ids) {
+    addThread(state, id)
+    const error = id === 'failed' ? '{"codexErrorInfo":"sandboxError","message":"private"}' : null
+    turns.prepare('INSERT INTO thread_turns VALUES (?, ?, 1, ?, ?, 1700000000, 1700000020)').run(id, id, id, error)
+  }
+  turns.close()
+  await hold(t, locks, ...ids)
+  const states = await scan(home)
+  assert.deepEqual(states.map(m => [m.payload.primary_state, m.payload.reason]), [
+    ['finished', 'turn_completed'], ['error', 'runtime_error'], ['idle', 'unknown']
+  ])
+  for (const message of states) {
+    assert.equal(message.payload.lifecycle, 'alive')
+    assert.equal(message.payload.pending_blockers, undefined)
+    assert.equal(message.occurred_at, '2023-11-14T22:13:40.000Z')
+  }
+  assert.doesNotMatch(JSON.stringify(states), /private/)
+})
+
+function rollout(id, ...events) {
+  return [
+    { timestamp: '2026-12-12T01:00:00Z', type: 'session_meta', payload: { id } },
+    ...events.map((payload, index) => ({ timestamp: '2026-12-12T01:00:0' + (index + 1) + '.123Z',
+      type: 'event_msg', payload }))
+  ].map(entry => JSON.stringify(entry) + '\n').join('')
+}
+
+test('Legacy Rollout boundaries identify empty threads, explicit interruptions and failed completions', async t => {
+  const { home, locks, state } = fixture(t)
+  const start = { type: 'task_started', turn_id: 'abc' }
+  const done = { type: 'task_complete', turn_id: 'abc', last_agent_message: 'private' }
+  const turns = {
+    fresh: [], running: [start], done: [start, done],
+    aborted: [start, { type: 'turn_aborted', turn_id: 'abc', reason: 'interrupted' }],
+    error: [start, { ...done, error: { codex_error_info: 'usage_limit_exceeded', message: 'private' } }]
+  }
+  for (const [id, events] of Object.entries(turns)) {
+    const path = join(home, id + '.jsonl')
+    writeFileSync(path, rollout(id, ...events))
+    addThread(state, id, path, 'cli', 'legacy')
+  }
+  await hold(t, locks, ...Object.keys(turns))
+  const results = await scan(home)
+  const byId = Object.fromEntries(results.map(m => [m.instance_id, m.payload]))
+  assert.equal(byId['codex:fresh'].reason, 'initialized')
+  assert.equal(byId['codex:running'].primary_state, 'working')
+  assert.equal(byId['codex:done'].reason, 'turn_completed')
+  assert.equal(byId['codex:aborted'].reason, 'user_interrupted')
+  assert.equal(byId['codex:error'].reason, 'quota_exhausted')
+  assert.equal(results[0].occurred_at, '2026-12-12T01:00:02.123Z')
+  assert.doesNotMatch(JSON.stringify(results), /private/)
+})
+
+test('Unprojected Rollout boundaries supersede a lagging SQLite turn and retain the native timestamp', async t => {
+  const { home, locks, state } = fixture(t)
+  const turns = history(home)
+  turns.exec(`
+    CREATE TABLE thread_history_projection_state (thread_id TEXT PRIMARY KEY, next_rollout_byte_offset INTEGER);
+    INSERT INTO thread_turns VALUES ('x', 'old', 1, 'completed', NULL, 1700000000, 1700000020);
+  `)
+  const path = join(home, 'live.jsonl')
+  addThread(state, 'x', path)
+  const before = rollout('x', { type: 'task_complete', turn_id: 'old', last_agent_message: '测试' })
+  const started = JSON.stringify({ timestamp: '2026-12-12T01:00:05.000Z', type: 'event_msg',
+    payload: { type: 'task_started', turn_id: 'new' } }) + '\n'
+  const oldFinish = JSON.stringify({ timestamp: '2026-12-12T01:00:06.000Z', type: 'event_msg',
+    payload: { type: 'task_complete', turn_id: 'old' } }) + '\n'
+  writeFileSync(path, before + started + oldFinish)
+  turns.prepare("INSERT INTO thread_history_projection_state VALUES ('x', ?)").run(Buffer.byteLength(before))
+  turns.close()
+  await hold(t, locks, 'x')
+  const [working] = await scan(home)
+  assert.equal(working.payload.primary_state, 'working')
+  assert.equal(working.occurred_at, '2026-12-12T01:00:05.000Z')
+  writeFileSync(path, before + started + JSON.stringify({ timestamp: '2026-12-12T01:00:08.000Z',
+    type: 'event_msg', payload: { type: 'task_complete', turn_id: 'new' } }) + '\n')
+  const [finished] = await scan(home)
+  assert.equal(finished.payload.reason, 'turn_completed')
+  assert.equal(finished.occurred_at, '2026-12-12T01:00:08.000Z')
+})
+
+test('An unindexed writer or unreadable history aborts the full scan', async t => {
+  const { home, locks, state } = fixture(t)
+  await hold(t, locks, 'x')
+  await assert.rejects(scan(home), /Unindexed Codex writer/)
+  const path = join(home, 'thread.jsonl')
+  addThread(state, 'x', path, 'cli', 'legacy')
+  await assert.rejects(scan(home))
+  writeFileSync(path, rollout('other'))
+  await assert.rejects(scan(home), /Mismatched/)
+  writeFileSync(path, rollout('x') + '{"type":"event_msg","payload":{"type":"task_started"')
+  await assert.rejects(scan(home))
+  writeFileSync(path, '{"type":"response_item","payload":{"content":"private"}}\n')
+  await assert.rejects(scan(home))
+})
+
+test('Only closed failed children from the live parent’s current turn rejoin the scan as ended', async t => {
+  const { home, locks, state } = fixture(t)
+  const turns = history(home)
+  addThread(state, 'parent')
+  turns.exec(`INSERT INTO thread_turns VALUES ('parent', 'new', 2, 'inProgress', NULL, 1700000000, NULL)`)
+  for (const [id, status, when] of [
+    ['failed', 'failed', 1700000004], ['old', 'failed', 1699999900],
+    ['done', 'completed', 1700000002], ['unloaded', 'inProgress', null]
+  ]) {
+    addThread(state, id)
+    state.prepare("INSERT INTO thread_spawn_edges VALUES ('parent', ?, 'closed')").run(id)
+    turns.prepare('INSERT INTO thread_turns VALUES (?, ?, 1, ?, NULL, ?, ?)').run(id, id, status, when, when)
+  }
+  await hold(t, locks, 'parent')
+  const active = await scan(home)
+  assert.deepEqual(active.map(m => m.instance_id), ['codex:failed', 'codex:parent'])
+  assert.equal(active[0].payload.primary_state, 'error')
+  assert.equal(active[0].payload.lifecycle, 'ended')
+  assert.equal(active[0].payload.topology.parent_instance_id, 'codex:parent')
+  turns.exec("UPDATE thread_turns SET status = 'completed', completed_at = 1700000020 WHERE thread_id = 'parent'")
+  turns.close()
+  assert.deepEqual((await scan(home)).map(m => m.instance_id), ['codex:parent'])
+})
+
+test('A partial Rollout write fails the batch without disclosing the damaged record', async t => {
+  const { home, locks, state } = fixture(t)
+  const path = join(home, 'live.jsonl')
+  addThread(state, 'x', path, 'cli', 'legacy')
+  await hold(t, locks, 'x')
+  writeFileSync(path, rollout('x') + '{"type":"event_msg","payload":private_partial')
+  await assert.rejects(scan(home), error => !error.message.includes('private_partial'))
+  writeFileSync(path, rollout('x') + '{"typ')
+  await assert.rejects(scan(home))
+})
+
+test('A subagent with a missing parent keeps its identity and declares the topology gap', async t => {
+  const { home, locks, state } = fixture(t)
+  const path = join(home, 'child.jsonl')
+  writeFileSync(path, rollout('child', { type: 'task_started', turn_id: 't1' }))
+  addThread(state, 'child', path, 'cli', 'legacy')
+  state.exec("UPDATE threads SET thread_source = 'subagent' WHERE id = 'child'")
+  await hold(t, locks, 'child')
+  const [child] = await scan(home)
+  assert.equal(child.instance_id, 'codex:child')
+  assert.equal(child.payload.topology.parent_instance_id, undefined)
+  assert.ok(child.payload.blind_spots.includes('subagent_topology'))
+})
+
+test('A writer index can only supply a regular Rollout file as history', async t => {
+  const { home, locks, state } = fixture(t)
+  const path = join(home, 'settings.json')
+  addThread(state, 'x', path, 'cli', 'legacy')
+  writeFileSync(path, rollout('x'))
+  await hold(t, locks, 'x')
+  await assert.rejects(scan(home))
+})
