@@ -5,6 +5,6 @@
 - [Claude Code（`claude`）Adapter 映射规范](./claude.md)（[决策记录](https://github.com/TsichiChang/agent-monitor/issues/16)）
 - [OpenAI Codex CLI（`codex`）Adapter 映射规范](./codex.md)（[决策记录](https://github.com/TsichiChang/agent-monitor/issues/17)）
 - [Google Antigravity（`agy`）Adapter 映射规范](./agy.md)（[决策记录](https://github.com/TsichiChang/agent-monitor/issues/18)）
-- `pi.md` — pi coding agent（`pi`）Adapter 映射规范（由 [#19](https://github.com/TsichiChang/agent-monitor/issues/19) 定稿）
+- [pi coding agent（`pi`）Adapter 映射规范](./pi.md)（[决策记录](https://github.com/TsichiChang/agent-monitor/issues/19)）
 
 所有分端 Adapter 规范均严格受主规范 [`docs/spec/01`–`05`](../README.md) 与 [`schemas/v1/`](../../../schemas/v1/) 约束。
