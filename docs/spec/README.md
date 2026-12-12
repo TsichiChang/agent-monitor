@@ -30,9 +30,9 @@
 
 ### 分端 Adapter 映射规范（`docs/spec/adapters/`）
 
-各 **Harness** 的逐项原生信号映射、合成标识规则、探活实现与降级盲区声明将作为分端映射文档落地于 `docs/spec/adapters/`（由独立分端决策工单分别定稿）：
+各端的信号映射、标识、探活与观测盲区见[分端规范索引](./adapters/README.md)。
 
-- `docs/spec/adapters/claude.md`（Claude Code，`claude`）
+- [Claude Code（`claude`）](./adapters/claude.md)
 - `docs/spec/adapters/codex.md`（OpenAI Codex CLI，`codex`）
 - `docs/spec/adapters/agy.md`（Google Antigravity，`agy`）
 - `docs/spec/adapters/pi.md`（pi coding agent，`pi`）
