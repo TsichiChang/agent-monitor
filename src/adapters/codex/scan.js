@@ -2,10 +2,9 @@ import { execFile } from 'node:child_process'
 import { constants, existsSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
-import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { fingerprint } from '../../process.js'
+import { openReadOnlyDatabase } from '../database.js'
 import { profileDirectory } from '../profile.js'
 import { instance, internal, threadDetails, timestamp, turnState } from './common.js'
 
@@ -52,14 +51,6 @@ async function activeWriters(home) {
     if (error.code === 'ENOENT') throw new Error('Codex scan requires python3 on PATH')
     throw new Error('Cannot read Codex writer locks in ' + locks)
   }
-}
-
-function database(path) {
-  // SQLite can create -wal and -shm even on a read-only connection to a closed WAL database.
-  const url = pathToFileURL(path)
-  if (!existsSync(path + '-wal')) url.searchParams.set('immutable', '1')
-  else if (!existsSync(path + '-shm')) throw new Error('Incomplete Codex WAL')
-  return new DatabaseSync(url.href, { readOnly: true })
 }
 
 function parseRecord(raw) {
@@ -149,7 +140,7 @@ function diskSnapshot(row, turn, pid, scannedAt, lifecycle = 'alive') {
 export async function scan({ home = profileDirectory('codex') } = {}) {
   const scannedAt = new Date().toISOString()
   const writers = await activeWriters(home)
-  const state = database(join(home, 'state_5.sqlite'))
+  const state = openReadOnlyDatabase(join(home, 'state_5.sqlite'))
   let history
   try {
     const thread = state.prepare(`
@@ -158,7 +149,7 @@ export async function scan({ home = profileDirectory('codex') } = {}) {
       FROM threads t LEFT JOIN thread_spawn_edges e ON t.id = e.child_thread_id WHERE t.id = ?
     `)
     const path = join(home, 'thread_history_1.sqlite')
-    if (existsSync(path)) history = database(path)
+    if (existsSync(path)) history = openReadOnlyDatabase(path)
     const latest = history && latestTurnQuery(history)
     const children = state.prepare(`
       SELECT child_thread_id FROM thread_spawn_edges JOIN threads ON child_thread_id = id

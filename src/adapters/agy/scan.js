@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process'
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
+import { openReadOnlyDatabase } from '../database.js'
 import { profileDirectory } from '../profile.js'
 import { errorKind, instanceId } from './common.js'
 
@@ -121,8 +121,7 @@ export async function scanActive({ home = profileDirectory('agy'), executable = 
   for (const root of new Set(roots)) {
     const path = join(root, 'conversation_summaries.db')
     if (!dataDirs && !statSync(path, { throwIfNoEntry: false })) continue
-    // Normal read-only mode includes uncheckpointed WAL updates.
-    const db = new DatabaseSync(path, { readOnly: true, timeout: 500 })
+    const db = openReadOnlyDatabase(path)
     try {
       const query = db.prepare(`
         SELECT conversation_id, parent_conversation_id, status, not_fully_idle, killed, last_modified_time,

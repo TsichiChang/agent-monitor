@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -41,7 +41,7 @@ function index(t, home, name = 'antigravity-cli') {
   const root = join(home, '.gemini', name)
   mkdirSync(root, { recursive: true })
   const db = new DatabaseSync(join(root, 'conversation_summaries.db'))
-  t.after(() => db.close())
+  t.after(() => { if (db.isOpen) db.close() })
   db.exec(`
     PRAGMA journal_mode = WAL;
     CREATE TABLE conversation_summaries (
@@ -59,7 +59,7 @@ function index(t, home, name = 'antigravity-cli') {
     modified = '2026-12-12 19:01:02.123456+08:00' } = {}) {
     insert.run(id, parent, 'CASCADE_RUN_STATUS_' + status, background, killed, modified)
   }
-  return { add, root }
+  return { add, root, db }
 }
 
 function snapshots(messages) {
@@ -77,6 +77,18 @@ function snapshots(messages) {
     return frame
   })
 }
+
+test('Scanning a closed agy WAL database leaves the client directory unchanged', async t => {
+  const { home, list, run } = fixture(t)
+  const { root, add, db } = index(t, home)
+  add('live', { status: 'RUNNING' })
+  list(['live', 'active'])
+  db.close()
+  const files = readdirSync(root)
+  const [frame] = await run()
+  assert.equal(frame.payload.primary_state, 'working')
+  assert.deepEqual(readdirSync(root), files)
+})
 
 test('Only CLI-active IDs get snapshots from uncheckpointed SQLite WAL rows across native roots', async t => {
   const { home, list, run } = fixture(t)
