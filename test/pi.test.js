@@ -372,6 +372,24 @@ test('An RPC host reconciles only confirmed human requests by ID, including over
   }
 })
 
+test('a late dialog close preserves the host requests that replaced it', () => {
+  const { send, snapshots } = started({ mode: 'rpc' })
+  send('agent_start')
+  send('ui_prompt_start', { kind: 'confirm' })
+  const requests = [{ id: 'one', method: 'confirm' }, { id: 'two', method: 'select' }]
+  const [replacement] = send('pending_ui_requests', { requests })
+  assert.equal(replacement.payload.pending_blockers.length, 2)
+  assert.deepEqual(send('ui_prompt_end'), [])
+  assert.deepEqual(send('agent_settled', { aborted: false }), [])
+
+  send('extension_ui_response', { id: 'one', confirmed: true })
+  const [remaining] = snapshots()
+  assert.equal(remaining.payload.reason, 'user_question')
+  assert.deepEqual(remaining.payload.pending_blockers, [replacement.payload.pending_blockers[1]])
+  const done = send('extension_ui_closed', { id: 'two' })
+  assert.deepEqual(done.map(frame => frame.type), ['hitl.resolved', 'turn.ended'])
+})
+
 test('An RPC host joins a known session from get_state and supplies its pending table separately', () => {
   const { send, snapshots } = harness({ mode: 'rpc', sourceKind: 'daemon' })
   const state = {

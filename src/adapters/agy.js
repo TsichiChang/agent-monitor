@@ -5,9 +5,29 @@ const hookGaps = [
   'approval_state', 'user_question', 'subagent_topology', 'transient_retry',
   'background_tasks', 'process_liveness',
 ]
+const runtimeLimits = ['MAX_INVOCATIONS', 'MAX_FORCED_INVOCATIONS', 'MAX_TOKEN_BUDGET_EXCEEDED']
 
 function metadata(fields) {
   return Object.fromEntries(Object.entries(fields).filter(([, value]) => hasText(value)))
+}
+
+function stop({ terminationReason, error, fullyIdle }, emit) {
+  if (!hasText(terminationReason)) return []
+  if (terminationReason === 'USER_CANCELED') return emit('turn.interrupted')
+  if (hasText(error) && runtimeLimits.includes(terminationReason)) {
+    return emit('error.occurred', { kind: 'runtime_error', fatal: false, error_code: terminationReason })
+  }
+  if (terminationReason === 'ERROR' || hasText(error)) {
+    return emit('error.occurred', { kind: errorKind(error), fatal: false })
+  }
+  // continuationActive records a continuation requested by an earlier Stop.
+  if (terminationReason === 'NO_TOOL_CALL' && fullyIdle === true) {
+    return emit('turn.ended', { skip_classifier: true })
+  }
+  return emit('state.snapshot', {
+    primary_state: 'idle', reason: 'unknown', lifecycle: 'alive',
+    confidence: 'inferred', blind_spots: [...hookGaps, 'turn_boundary'],
+  })
 }
 
 export function hook(input) {
@@ -43,25 +63,8 @@ export function hook(input) {
         confidence: 'inferred', blind_spots: [...hookGaps],
       } }]
     }
-    case 'Stop': {
-      const { terminationReason, error } = input
-      if (!hasText(terminationReason)) return []
-      if (terminationReason === 'USER_CANCELED') return emit('turn.interrupted')
-      if (terminationReason === 'ERROR' || hasText(error)) {
-        if (['MAX_INVOCATIONS', 'MAX_FORCED_INVOCATIONS', 'MAX_TOKEN_BUDGET_EXCEEDED'].includes(terminationReason)) {
-          return emit('error.occurred', { kind: 'runtime_error', fatal: false, error_code: terminationReason })
-        }
-        return emit('error.occurred', { kind: errorKind(error), fatal: false })
-      }
-      // continuationActive records a continuation requested by an earlier Stop.
-      if (terminationReason === 'NO_TOOL_CALL' && input.fullyIdle === true) {
-        return emit('turn.ended', { skip_classifier: true })
-      }
-      return emit('state.snapshot', {
-        primary_state: 'idle', reason: 'unknown', lifecycle: 'alive',
-        confidence: 'inferred', blind_spots: [...hookGaps, 'turn_boundary'],
-      })
-    }
+    case 'Stop':
+      return stop(input, emit)
     default:
       return []
   }

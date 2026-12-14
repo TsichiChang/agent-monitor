@@ -92,6 +92,23 @@ test('the active turn emits one change per state transition and keeps activity s
   assert.deepEqual(changes, ['initialized', 'running', 'turn_completed', 'running', 'user_interrupted'])
 })
 
+test('a new turn started by onChange cancels classification before it runs', () => {
+  const calls = []
+  const { send, instance } = monitor({
+    classify(excerpt) {
+      calls.push(excerpt)
+      return 'waiting_input'
+    },
+    onChange() {
+      if (instance().reason === 'classifying') send('turn.started', { turn_id: 'next' })
+    },
+  })
+  send('turn.started')
+  send('turn.ended', { last_assistant_excerpt: 'Continue?' })
+  assert.deepEqual(calls, [])
+  assert.equal(instance().reason, 'running')
+})
+
 test('a classifier deadline finishes the turn once and discards late decisions', async () => {
   const pending = Promise.withResolvers()
   const { send, advance, instance } = monitor({

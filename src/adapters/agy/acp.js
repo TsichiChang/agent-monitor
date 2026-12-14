@@ -16,6 +16,27 @@ function forget(instance, ...maps) {
   }
 }
 
+function subagentState(state) {
+  if (state?.state === 'running') return { primary_state: 'working', reason: 'running' }
+  if (state?.state === 'requires_action') return { primary_state: 'waiting_input', reason: 'unknown' }
+  if (state?.state !== 'idle') return
+  switch (state.stopReason) {
+    case 'error': return { primary_state: 'error', reason: errorKind(state.error?.message) }
+    case 'cancelled': return { primary_state: 'idle', reason: 'user_interrupted' }
+    case 'end_turn': return { primary_state: 'finished', reason: 'turn_completed' }
+    default: return { primary_state: 'idle', reason: 'unknown' }
+  }
+}
+
+function permissionResult(options, { outcome, optionId }) {
+  if (outcome === 'cancelled') return 'dismissed'
+  if (outcome !== 'selected') return 'unknown'
+  const kind = options.get(optionId)
+  if (['allow_once', 'allow_always'].includes(kind)) return 'approved'
+  if (['reject_once', 'reject_always'].includes(kind)) return 'denied'
+  return 'unknown'
+}
+
 export function createAcpObserver({ scope, complete = true, onCoverageLost } = {}) {
   function sessionId(raw) {
     if (hasText(raw)) return instanceId(scope ? `acp:${scope}:${raw}` : raw)
@@ -64,10 +85,9 @@ export function createAcpObserver({ scope, complete = true, onCoverageLost } = {
     const blocker = { kind: 'permission_approval', blocker_id: crypto.randomUUID() }
     if (hasText(params.toolCall?.name)) blocker.tool_name = params.toolCall.name
     const options = new Map()
-    if (Array.isArray(params.options)) {
-      for (const option of params.options) {
-        if (hasText(option?.optionId)) options.set(option.optionId, option.kind)
-      }
+    const choices = Array.isArray(params.options) ? params.options : []
+    for (const option of choices) {
+      if (hasText(option?.optionId)) options.set(option.optionId, option.kind)
     }
     requests.set(id, { instance, blocker, options })
     return report(instance, 'working', 'running', 'hitl.requested', blocker)
@@ -117,26 +137,25 @@ export function createAcpObserver({ scope, complete = true, onCoverageLost } = {
       parent_instance_id: parent, link_confidence: 'explicit', participation: 'participant',
     }
     topology.set(child, link)
-    const snapshot = (primary, reason = 'unknown') => report(child, primary, reason, 'state.snapshot')
-    switch (state?.state) {
-      case 'running': return snapshot('working', 'running')
-      case 'requires_action': return snapshot('waiting_input')
-      case 'idle':
-        switch (state.stopReason) {
-          case 'error': return snapshot('error', errorKind(state.error?.message))
-          case 'cancelled': return snapshot('idle', 'user_interrupted')
-          case 'end_turn': return snapshot('finished', 'turn_completed')
-          default: return snapshot('idle')
-        }
+    const status = subagentState(state)
+    if (status) return report(child, status.primary_state, status.reason, 'state.snapshot')
+
+    const unknown = state === null || state?.state === 'unknown'
+    if (unknown && !pendingFor(child).length && latest.delete(child)) onCoverageLost?.()
+    if (!newLink) return []
+    if (latest.has(child)) latest.get(child).payload.topology = link
+    return [{ type: 'topology.linked', instance_id: child, payload: link }]
+  }
+
+  function toolUpdate(instance, { name, status, toolCallId }) {
+    // The call name and status can arrive in separate updates.
+    if (name === 'swarm_wait' && hasText(toolCallId)) swarmWait.set(instance, toolCallId)
+    const waiting = hasText(toolCallId) && swarmWait.get(instance) === toolCallId
+    if (waiting && (status === 'completed' || status === 'failed')) swarmWait.delete(instance)
+    if (waiting && status === 'in_progress' && latest.get(instance)?.payload.primary_state !== 'waiting_input') {
+      return report(instance, 'idle', 'waiting_peer', 'idle.entered', { reason: 'waiting_peer' })
     }
-    if ((state === null || state?.state === 'unknown') && !pendingFor(child).length && latest.delete(child)) {
-      onCoverageLost?.()
-    }
-    if (newLink) {
-      if (latest.has(child)) latest.get(child).payload.topology = link
-      return [{ type: 'topology.linked', instance_id: child, payload: link }]
-    }
-    return []
+    return report(instance, 'working', 'running', 'turn.activity', hasText(name) ? { tool_name: name } : {})
   }
 
   function updateSession(instance, update) {
@@ -153,17 +172,8 @@ export function createAcpObserver({ scope, complete = true, onCoverageLost } = {
       case 'plan_update':
         return report(instance, 'working', 'running', 'turn.activity')
       case 'tool_call':
-      case 'tool_call_update': {
-        const { name, status, toolCallId } = update
-        if (name === 'swarm_wait' && hasText(toolCallId)) swarmWait.set(instance, toolCallId)
-        if (hasText(toolCallId) && swarmWait.get(instance) === toolCallId) {
-          if (status === 'completed' || status === 'failed') swarmWait.delete(instance)
-          if (status === 'in_progress' && latest.get(instance)?.payload.primary_state !== 'waiting_input') {
-            return report(instance, 'idle', 'waiting_peer', 'idle.entered', { reason: 'waiting_peer' })
-          }
-        }
-        return report(instance, 'working', 'running', 'turn.activity', hasText(name) ? { tool_name: name } : {})
-      }
+      case 'tool_call_update':
+        return toolUpdate(instance, update)
       case 'compaction_update':
         if (update.status === 'in_progress') return report(instance, 'working', 'compacting', 'compact.started')
         if (['completed', 'failed', 'cancelled'].includes(update.status)) {
@@ -245,12 +255,7 @@ export function createAcpObserver({ scope, complete = true, onCoverageLost } = {
     }
     if (request?.options && result?.outcome) {
       requests.delete(id)
-      const { outcome, optionId } = result.outcome
-      if (outcome === 'cancelled') return resolve(request, 'dismissed')
-      const kind = outcome === 'selected' && request.options.get(optionId)
-      if (['allow_once', 'allow_always'].includes(kind)) return resolve(request, 'approved')
-      if (['reject_once', 'reject_always'].includes(kind)) return resolve(request, 'denied')
-      return resolve(request, 'unknown')
+      return resolve(request, permissionResult(request.options, result.outcome))
     }
     if (!call || (!result && !error)) return []
     if (call.method === 'session/prompt' && !error && !hasText(result.stopReason)) return []

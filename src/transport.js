@@ -78,12 +78,13 @@ export function createPersistent(source, {
 } = {}) {
   if (!canSend(path)) return { send() {}, sync() {}, async close() {} }
   const epoch = randomUUID()
+  const interval_ms = Math.max(1000, Math.trunc(heartbeatMs))
   let socket
   let online = false
   let retry
   let heartbeat
   let outbox
-  let resumeBatch
+  let pendingBatch
   let dropped = 0
   let delay = 250
   let seq = 0
@@ -104,26 +105,27 @@ export function createPersistent(source, {
       return
     }
     if (!Array.isArray(messages)) return
-    const batch = { sync_id: randomUUID(), scope, reason }
-    resumeBatch = undefined
-    if (!send({ type: 'adapter.sync_start', payload: batch })) return
-    // Walk the caller's cache at the reader's pace, keeping queue space for live events.
-    let index = 0
-    function pump() {
-      resumeBatch = undefined
-      while (index < messages.length) {
-        if (socket.writableNeedDrain) {
-          resumeBatch = pump
-          return
-        }
-        const message = messages[index++]
-        if (message?.type !== 'state.snapshot') return
-        const payload = { ...message.payload, sync_id: batch.sync_id }
-        if (!send({ ...message, payload })) return
+    const header = { sync_id: randomUUID(), scope, reason }
+    pendingBatch = undefined
+    if (!send({ type: 'adapter.sync_start', payload: header })) return
+    sendBatch({ header, messages, index: 0 })
+  }
+
+  // Pause at the next unsent snapshot. Live events can still use the outbox.
+  function sendBatch(batch) {
+    const { header, messages } = batch
+    pendingBatch = undefined
+    while (batch.index < messages.length) {
+      if (socket.writableNeedDrain) {
+        pendingBatch = batch
+        return
       }
-      send({ type: 'adapter.sync_end', payload: { ...batch, snapshot_count: index } })
+      const message = messages[batch.index++]
+      if (message?.type !== 'state.snapshot') return
+      const payload = { ...message.payload, sync_id: header.sync_id }
+      if (!send({ ...message, payload })) return
     }
-    pump()
+    send({ type: 'adapter.sync_end', payload: { ...header, snapshot_count: batch.index } })
   }
 
   function finish() {
@@ -145,7 +147,7 @@ export function createPersistent(source, {
         clearTimeout(limit)
         resolve()
       })
-      if (!resumeBatch) finish()
+      if (!pendingBatch) finish()
     })
     return closed
   }
@@ -160,11 +162,16 @@ export function createPersistent(source, {
   }
 
   function drained(dirty) {
-    if (dirty && !closed) sync()
-    else if (resumeBatch) {
-      resumeBatch()
-      if (closed && !resumeBatch) finish()
-    }
+    if (dirty && !closed) return sync()
+    if (!pendingBatch) return
+    sendBatch(pendingBatch)
+    if (closed && !pendingBatch) finish()
+  }
+
+  function sendHeartbeat() {
+    if (socket.writableNeedDrain || !canHeartbeat()) return
+    const payload = { interval_ms, dropped_count: dropped }
+    if (send({ type: 'adapter.heartbeat', payload })) dropped = 0
   }
 
   function connect(initial = false) {
@@ -173,7 +180,7 @@ export function createPersistent(source, {
     socket.on('error', () => socket.destroy())
     socket.once('close', () => {
       online = false
-      resumeBatch = undefined
+      pendingBatch = undefined
       clearInterval(heartbeat)
       if (closed) return
       retry = setTimeout(connect, delay * (0.8 + Math.random() * 0.4)).unref()
@@ -183,12 +190,7 @@ export function createPersistent(source, {
       delay = 250
       if (closed) return
       if (!initial) start('reconnect')
-      const interval_ms = Math.max(1000, Math.trunc(heartbeatMs))
-      heartbeat = setInterval(() => {
-        if (socket.writableNeedDrain || !canHeartbeat()) return
-        const payload = { interval_ms, dropped_count: dropped }
-        if (send({ type: 'adapter.heartbeat', payload })) dropped = 0
-      }, interval_ms).unref()
+      heartbeat = setInterval(sendHeartbeat, interval_ms).unref()
     })
     // Queue startup before returning so a short-lived client can send and close immediately.
     if (initial) start('bootstrap')

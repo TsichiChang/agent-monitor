@@ -28,65 +28,75 @@ export function observePiSession(sessionId, event) {
 
 export default function piExtension(pi) {
   if (['1', 'true'].includes(process.env.AGENT_MONITOR_DISABLED)) return
+  const active = globalThis[sessions] ??= new Map()
   let observer
   let connection
   let manager
   let sessionId
 
+  // Other sessions need an update only when the process switches between one and two sessions.
+  function notifySingleSession(shared) {
+    if (active.size !== 1) return
+    const [notify] = active.values()
+    notify({ type: 'process_shared', shared })
+  }
+
+  function start(event, ctx) {
+    manager = ctx.sessionManager
+    sessionId = manager.getSessionId()
+    if (!sessionId || active.has(sessionId)) return
+    const previous = globalThis[handoff]?.get(manager)
+    globalThis[handoff]?.delete(manager)
+    observer = createPiObserver({
+      pid: process.pid, sessionId, process: fingerprint(process.pid, active.size > 0),
+      mode: ctx.mode, hasUI: ctx.hasUI, cwd: ctx.cwd, title: manager.getSessionName?.(), model: ctx.model,
+    })
+    if (!observer) return
+    const [opening] = observer.observe({
+      ...event, isIdle: ctx.isIdle?.(), hasPendingMessages: ctx.hasPendingMessages?.(), previous,
+    })
+    // A fresh session sends instance.started after the initial sync.
+    // An existing session joins through the sync itself.
+    let includeSnapshot = opening.type === 'state.snapshot'
+    connection = createPersistent(observer.source, {
+      snapshots: () => includeSnapshot ? observer.snapshots() : [],
+      defaultBlindSpots: observer.defaultBlindSpots,
+    })
+    if (!includeSnapshot) connection.send(opening)
+    includeSnapshot = true
+    notifySingleSession(true)
+    active.set(sessionId, handle)
+  }
+
+  function stop() {
+    for (const unsubscribe of subscriptions) {
+      if (typeof unsubscribe === 'function') unsubscribe()
+    }
+    if (active.get(sessionId) === handle) {
+      active.delete(sessionId)
+      notifySingleSession(false)
+    }
+    return connection?.close()
+  }
+
   function handle(event, ctx) {
-    const active = globalThis[sessions] ??= new Map()
     let shutdown = event?.type === 'session_shutdown'
     try {
-      if (event.type === 'session_start') {
-        manager = ctx.sessionManager
-        sessionId = manager.getSessionId()
-        if (!sessionId || active.has(sessionId)) return
-        const previous = globalThis[handoff]?.get(manager)
-        globalThis[handoff]?.delete(manager)
-        observer = createPiObserver({
-          pid: process.pid, sessionId, process: fingerprint(process.pid, active.size > 0),
-          mode: ctx.mode, hasUI: ctx.hasUI, cwd: ctx.cwd, title: manager.getSessionName?.(), model: ctx.model,
-        })
-        if (!observer) return
-        const [opening] = observer.observe({
-          ...event, isIdle: ctx.isIdle?.(), hasPendingMessages: ctx.hasPendingMessages?.(), previous,
-        })
-        // Fresh sessions begin with the live event. Existing sessions join in
-        // the initial sync batch, including a handoff from /reload.
-        let live = opening.type === 'state.snapshot'
-        connection = createPersistent(observer.source, {
-          snapshots: () => live ? observer.snapshots() : [],
-          defaultBlindSpots: observer.defaultBlindSpots,
-        })
-        if (!live) connection.send(opening)
-        live = true
-        if (active.size === 1) active.values().next().value({ type: 'process_shared', shared: true })
-        active.set(sessionId, handle)
-      } else if (connection) {
-        if (event.type === 'session_shutdown' && event.reason === 'reload') {
-          const reloads = globalThis[handoff] ??= new WeakMap()
-          reloads.set(manager, observer.snapshots()[0])
-        }
-        for (const message of observer.observe(event)) {
-          if (message.type === 'instance.ended' || message.payload.fatal || message.payload.lifecycle === 'ended') {
-            shutdown = true
-          }
-          connection.send(message)
-        }
+      if (event.type === 'session_start') return start(event, ctx)
+      if (connection && shutdown && event.reason === 'reload') {
+        const reloads = globalThis[handoff] ??= new WeakMap()
+        reloads.set(manager, observer.snapshots()[0])
+      }
+      const messages = connection ? observer.observe(event) : []
+      for (const message of messages) {
+        const { type, payload } = message
+        if (type === 'instance.ended' || payload.fatal || payload.lifecycle === 'ended') shutdown = true
+        connection.send(message)
       }
     } catch {
       // Stale contexts and unavailable monitoring must be invisible to pi.
     }
-    if (shutdown) {
-      for (const unsubscribe of subscriptions) {
-        if (typeof unsubscribe === 'function') unsubscribe()
-      }
-      if (active.get(sessionId) === handle) {
-        active.delete(sessionId)
-        if (active.size === 1) active.values().next().value({ type: 'process_shared', shared: false })
-      }
-      return connection?.close()
-    }
+    if (shutdown) return stop()
   }
 
   const subscriptions = events.map(type => pi.on(type, handle))

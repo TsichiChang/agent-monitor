@@ -1,3 +1,14 @@
+import { createHash } from 'node:crypto'
+
+export function text(value) {
+  return typeof value === 'string' && value.length ? value : undefined
+}
+
+export function scopedId(prefix, id, limit = 128) {
+  if (Buffer.byteLength(prefix + id) <= limit) return prefix + id
+  return prefix + 'sha256:' + createHash('sha256').update(id).digest('hex')
+}
+
 // The host has already matched both ends of these relationships.
 export function relationship(input) {
   if (!['explicit', 'heuristic'].includes(input?.link_confidence)) return

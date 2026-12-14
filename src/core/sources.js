@@ -7,29 +7,34 @@ const phases = {
   'instance.ended': 6, 'error.occurred': 6,
 }
 
+// Within 50 ms, source authority breaks ties before the phase of a turn.
+function followsOtherSource(last, next, restoring) {
+  const delta = next.time - last.time
+  if (delta < -50) return false
+  if (delta > 50) return true
+  if (next.tier !== last.tier) return next.tier > last.tier
+  if (restoring) return true
+  if (next.turn && last.turn && next.turn !== last.turn) return delta >= 0
+  return next.phase >= last.phase
+}
+
 export function inOrder(node, frame, { stream, replay }) {
-  const { adapter_id, type, seq } = frame
-  const time = Date.parse(frame.occurred_at)
-  const last = node.order
-  const same = last?.adapter_id === adapter_id && last.stream === stream
-  const tier = authority[frame.source_kind]
-  const phase = phases[type] ?? 3
-  const turn = frame.payload.turn_id
-  const restoring = type === 'state.snapshot' && node.view.primary_state === 'stale'
-  if ((replay || restoring) && time < last?.time) return false
-  if (same) {
-    // A sequence orders live events. Replayed snapshots retain their native time.
-    if (time < last.time && (type === 'state.snapshot' || !seq)) return false
-  } else if (last) {
-    const delta = time - last.time
-    if (delta < -50) return false
-    if (delta <= 50 && tier < last.tier) return false
-    if (delta <= 50 && tier === last.tier && !restoring) {
-      const differentTurn = turn && last.turn && turn !== last.turn
-      if (differentTurn ? delta < 0 : phase < last.phase) return false
-    }
+  const { adapter_id, type, seq, source_kind, occurred_at, payload } = frame
+  const next = {
+    adapter_id, stream, time: Date.parse(occurred_at),
+    tier: authority[source_kind], phase: phases[type] ?? 3, turn: payload.turn_id,
   }
-  node.order = { adapter_id, stream, tier, phase, turn, time: Math.max(last?.time ?? time, time) }
+  const last = node.order
+  if (last) {
+    const sameStream = last.adapter_id === adapter_id && last.stream === stream
+    const restoring = type === 'state.snapshot' && node.view.primary_state === 'stale'
+    // A sequence orders live events. Replayed snapshots retain their native time.
+    if ((replay || restoring) && next.time < last.time) return false
+    if (sameStream && next.time < last.time && (type === 'state.snapshot' || !seq)) return false
+    if (!sameStream && !followsOtherSource(last, next, restoring)) return false
+    next.time = Math.max(last.time, next.time)
+  }
+  node.order = next
   return true
 }
 

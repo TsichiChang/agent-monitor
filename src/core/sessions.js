@@ -13,7 +13,7 @@ export class Topology {
     this.#retention = retention
   }
 
-  #parent(node, id) {
+  #setParent(node, id) {
     const { view } = node
     const siblings = this.#children.get(view.parent_instance_id)
     siblings?.delete(node)
@@ -53,34 +53,53 @@ export class Topology {
       node.links.session_hint = { time, explicit }
     }
     for (const key of ['group_id', 'role', 'member_name', 'participation', 'forked_from']) {
-      if (accept(key)) {
-        if (key === 'group_id' && !view.group_id && view.primary_state && !view.parent_instance_id) {
-          node.anchored = true
-        }
-        view[key] = info[key]
-        node.links[key] = { time, explicit }
+      if (!accept(key)) continue
+      if (key === 'group_id' && !view.group_id && view.primary_state && !view.parent_instance_id) {
+        node.anchored = true
       }
+      view[key] = info[key]
+      node.links[key] = { time, explicit }
     }
     if (!accept('parent_instance_id')) return true
-    let cycle = false
+    return this.#mergeParent(node, info.parent_instance_id, { time, explicit })
+  }
+
+  #mergeParent(node, parentId, evidence) {
+    // An explicit link may displace a weaker edge in a cycle.
     let weaker
-    for (let id = info.parent_instance_id; id; id = this.#instances.get(id)?.view.parent_instance_id) {
-      if (id === view.instance_id) {
-        if (!weaker) return false
-        this.#parent(weaker, null)
-        delete weaker.links.parent_instance_id
-        cycle = true
-        break
-      }
+    let id = parentId
+    while (id && id !== node.view.instance_id) {
       const ancestor = this.#instances.get(id)
-      if (explicit && ancestor?.links?.parent_instance_id?.explicit === false) weaker = ancestor
+      if (evidence.explicit && ancestor?.links?.parent_instance_id?.explicit === false) weaker = ancestor
+      id = ancestor?.view.parent_instance_id
     }
-    if (info.parent_instance_id !== view.parent_instance_id) this.#parent(node, info.parent_instance_id)
-    node.links.parent_instance_id = { time, explicit }
+    const cycle = id === node.view.instance_id
+    if (cycle) {
+      if (!weaker) return false
+      this.#setParent(weaker, null)
+      delete weaker.links.parent_instance_id
+    }
+    if (parentId !== node.view.parent_instance_id) this.#setParent(node, parentId)
+    node.links.parent_instance_id = evidence
     return !cycle
   }
 
-  sessions(now) {
+  #appendTree(members, root) {
+    // Append descendants breadth-first, starting at this group's new root.
+    const start = members.length
+    members.push(root)
+    for (let i = start; i < members.length; i++) {
+      const parent = members[i].view
+      const lost = parent.lifecycle === 'ended' || parent.primary_state === 'stale'
+      for (const child of this.#children.get(parent.instance_id) ?? []) {
+        if (!child.view.primary_state) continue
+        child.view.parent_lost = child.view.lifecycle === 'alive' && lost
+        members.push(child)
+      }
+    }
+  }
+
+  #groups() {
     const instances = this.#instances
     const groups = new Map()
     for (const root of instances.values()) {
@@ -94,19 +113,14 @@ export class Topology {
       const group = groups.get(key)
       if (!group_id || ['coordinator', 'leader', 'lead', 'root'].includes(role)) group.anchor = owner
       else if (owner.anchored) group.anchor ??= owner
-      const members = [root]
-      for (const node of members) {
-        group.members.push(node)
-        for (const child of this.#children.get(node.view.instance_id) ?? []) {
-          if (!child.view.primary_state) continue
-          child.view.parent_lost = child.view.lifecycle === 'alive' &&
-            (node.view.lifecycle === 'ended' || node.view.primary_state === 'stale')
-          members.push(child)
-        }
-      }
+      this.#appendTree(group.members, root)
     }
+    return groups
+  }
+
+  sessions(now) {
     this.nextArchive = Infinity
-    return Array.from(groups, ([key, group]) => {
+    return Array.from(this.#groups(), ([key, group]) => {
       const session = aggregate(group, key, now, this.#retention)
       if (session.eviction_scheduled_at && !session.archived) {
         this.nextArchive = Math.min(this.nextArchive, Date.parse(session.eviction_scheduled_at))
@@ -116,6 +130,31 @@ export class Topology {
   }
 }
 
+function sessionState(counts, hasError, root, instances) {
+  if (counts.waiting_input) return 'waiting_input'
+  if (counts.working) return 'working'
+  if (hasError) return 'error'
+  if (counts.stale) return 'stale'
+  if (root) return root.primary_state
+
+  const peers = instances.filter(i => i.participation === 'participant')
+  if (peers.some(i => i.lifecycle === 'alive' && i.primary_state === 'finished')) return 'finished'
+  if (peers.length && peers.every(i => i.lifecycle === 'ended' && i.primary_state === 'finished')) return 'finished'
+  return 'idle'
+}
+
+// Completion of a later turn retires errors from previously ended children.
+function digestedAt(anchor, members) {
+  if (anchor) return anchor.digestedAt ?? -Infinity
+  let latest = -Infinity
+  for (const { view, completedAt } of members) {
+    if (view.lifecycle === 'alive' && view.participation === 'participant' && completedAt > latest) {
+      latest = completedAt
+    }
+  }
+  return latest
+}
+
 function aggregate({ anchor, members }, key, now, { staleRetentionMs, endedRetentionMs }) {
   const root = anchor?.view
   const session_id = root?.instance_id ?? key
@@ -123,15 +162,8 @@ function aggregate({ anchor, members }, key, now, { staleRetentionMs, endedReten
   const counts = { idle: 0, working: 0, waiting_input: 0, finished: 0, error: 0, stale: 0 }
   const attention = []
   const instances = members.map(({ view }) => ({ ...view, session_id }))
-  let digested = anchor?.digestedAt ?? -Infinity
-  if (!root) {
-    for (const { view, completedAt } of members) {
-      if (view.lifecycle === 'alive' && view.participation === 'participant' && completedAt > digested) {
-        digested = completedAt
-      }
-    }
-  }
-  let error = false
+  const digested = digestedAt(anchor, members)
+  let hasError = false
   for (const node of members) {
     const { view } = node
     if (view.participation === 'auxiliary' && view.primary_state !== 'waiting_input') continue
@@ -139,18 +171,10 @@ function aggregate({ anchor, members }, key, now, { staleRetentionMs, endedReten
     if (view.primary_state === 'waiting_input' || view.primary_state === 'stale') attention.push(view.instance_id)
     if (view.primary_state === 'error' &&
         (node === anchor || view.lifecycle === 'alive' || node.since > digested)) {
-      error = true
+      hasError = true
       attention.push(view.instance_id)
     }
   }
-  const peers = instances.filter(i => i.participation === 'participant')
-  const finished = peers.some(i => i.lifecycle === 'alive' && i.primary_state === 'finished') ||
-    (peers.length > 0 && peers.every(i => i.lifecycle === 'ended' && i.primary_state === 'finished'))
-  let state = root?.primary_state ?? (finished ? 'finished' : 'idle')
-  if (counts.waiting_input) state = 'waiting_input'
-  else if (counts.working) state = 'working'
-  else if (error) state = 'error'
-  else if (counts.stale) state = 'stale'
   const active = instances.some(i => i.lifecycle === 'alive' && i.primary_state !== 'stale')
   const retention = instances.some(i => i.primary_state === 'stale') ? staleRetentionMs : endedRetentionMs
   const lastChange = Math.max(...members.map(node => node.changedAt))
@@ -158,9 +182,9 @@ function aggregate({ anchor, members }, key, now, { staleRetentionMs, endedReten
   const eviction = active ? null : lastChange + retention
   return {
     session_id, harness, root_instance_id: root?.instance_id ?? null,
-    group_id, aggregated_state: state,
+    group_id, aggregated_state: sessionState(counts, hasError, root, instances),
     root_state: root?.primary_state ?? null, root_reason: root?.reason ?? null,
-    has_degraded_nodes: error || counts.stale > 0 || instances.some(i => i.parent_lost),
+    has_degraded_nodes: hasError || counts.stale > 0 || instances.some(i => i.parent_lost),
     counts_by_state: counts, attention_instances: attention,
     archived: eviction !== null && eviction <= now, updated_at: iso(updated),
     eviction_scheduled_at: eviction === null ? null : iso(eviction),

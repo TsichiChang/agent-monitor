@@ -73,7 +73,20 @@ async function teamMembers(configDir) {
   return members
 }
 
-// Limit optional transcript reads to the tail. Incomplete lines are never evidence.
+function sessionRecords(tail, sessionId) {
+  const records = []
+  for (const line of tail.split('\n')) {
+    try {
+      const entry = JSON.parse(line)
+      if (entry?.sessionId === sessionId) records.push(entry)
+    } catch {
+      // The tail can start or end partway through a record.
+      continue
+    }
+  }
+  return records
+}
+
 async function recentRecords(file, sessionId) {
   const handle = await open(file, 'r').catch(() => null)
   if (!handle) return []
@@ -81,16 +94,7 @@ async function recentRecords(file, sessionId) {
     const { size } = await handle.stat()
     const buffer = Buffer.alloc(Math.min(size, 64 * 1024))
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, size - buffer.length)
-    const records = []
-    for (const line of buffer.toString('utf8', 0, bytesRead).split('\n')) {
-      try {
-        const entry = JSON.parse(line)
-        if (entry?.sessionId === sessionId) records.push(entry)
-      } catch {
-        continue
-      }
-    }
-    return records
+    return sessionRecords(buffer.toString('utf8', 0, bytesRead), sessionId)
   } catch {
     return []
   } finally {
@@ -118,10 +122,40 @@ function currentCalls(records, startedAt) {
   return calls
 }
 
+async function childSnapshot(parent, sessionId, folder, file, calls) {
+  const id = /^agent-([\w-]+)\.meta\.json$/.exec(file)?.[1]
+  if (!id) return
+  const instance_id = parent.instance_id + ':' + id
+  if (Buffer.byteLength(instance_id) > 256) return
+  const meta = await optionalJson(join(folder, file))
+  const started = calls.get(meta?.toolUseId)
+  if (!started || internalAgent(meta.agentType)) return
+
+  let occurred_at = started
+  let state = { primary_state: 'working', lifecycle: 'alive', reason: undefined }
+  // Keep a finished child only when its final reply confirms a failure in this call.
+  if (meta.finished) {
+    const records = await recentRecords(join(folder, 'agent-' + id + '.jsonl'), sessionId)
+    const reply = records.findLast(r => r.type === 'assistant' && r.agentId === id)
+    occurred_at = timestamp(reply?.timestamp)
+    if (reply?.isApiErrorMessage !== true || !occurred_at || occurred_at < started) return
+    state = { primary_state: 'error', lifecycle: 'ended', reason: 'api_error' }
+  }
+  return {
+    type: 'state.snapshot', instance_id, occurred_at,
+    payload: {
+      ...state, confidence: 'inferred',
+      process: { ...parent.payload.process, shared: true },
+      topology: { parent_instance_id: parent.instance_id, link_confidence: 'explicit' },
+      blind_spots: ['approval_state', 'user_question', 'transient_retry', 'background_tasks'],
+    },
+  }
+}
+
 async function withChildren(parent, row, configDir) {
   const snapshots = [parent]
-  if (parent.payload.primary_state !== 'working' || !parent.payload.process ||
-      typeof row.cwd !== 'string' || !isAbsolute(row.cwd) || !/^[\w-]+$/.test(row.sessionId)) return snapshots
+  if (parent.payload.primary_state !== 'working' || !parent.payload.process) return snapshots
+  if (typeof row.cwd !== 'string' || !isAbsolute(row.cwd) || !/^[\w-]+$/.test(row.sessionId)) return snapshots
   const project = join(configDir, 'projects', row.cwd.replace(/[^a-zA-Z0-9]/g, '-'))
   const folder = join(project, row.sessionId, 'subagents')
   const files = await readdir(folder).catch(() => [])
@@ -131,35 +165,13 @@ async function withChildren(parent, row, configDir) {
   if (last?.subtype === 'turn_duration' && last.pendingBackgroundAgentCount === 0) return snapshots
   const calls = currentCalls(records, row.startedAt)
   if (!calls.size) return snapshots
+  let active = 0
   for (const file of files) {
-    const id = /^agent-([\w-]+)\.meta\.json$/.exec(file)?.[1]
-    if (!id) continue
-    const instance_id = parent.instance_id + ':' + id
-    if (Buffer.byteLength(instance_id) > 256) continue
-    const meta = await optionalJson(join(folder, file))
-    if (!calls.has(meta?.toolUseId) || internalAgent(meta.agentType)) continue
-    let updated = calls.get(meta.toolUseId)
-    if (meta.finished) {
-      const child = await recentRecords(join(folder, 'agent-' + id + '.jsonl'), row.sessionId)
-      const reply = child.findLast(r => r.type === 'assistant' && r.agentId === id)
-      const failure = timestamp(reply?.timestamp)
-      if (reply?.isApiErrorMessage !== true || !failure || failure < updated) continue
-      updated = failure
-    }
-    snapshots.push({
-      type: 'state.snapshot', instance_id,
-      occurred_at: updated,
-      payload: {
-        primary_state: meta.finished ? 'error' : 'working',
-        lifecycle: meta.finished ? 'ended' : 'alive',
-        reason: meta.finished ? 'api_error' : undefined, confidence: 'inferred',
-        process: { ...parent.payload.process, shared: true },
-        topology: { parent_instance_id: parent.instance_id, link_confidence: 'explicit' },
-        blind_spots: ['approval_state', 'user_question', 'transient_retry', 'background_tasks'],
-      },
-    })
+    const child = await childSnapshot(parent, row.sessionId, folder, file, calls)
+    if (!child) continue
+    snapshots.push(child)
+    if (child.payload.lifecycle === 'alive') active++
   }
-  const active = snapshots.filter(s => s !== parent && s.payload.lifecycle === 'alive').length
   if (active && last.subtype === 'turn_duration' && last.pendingBackgroundAgentCount === active) {
     parent.occurred_at = timestamp(last.timestamp) ?? parent.occurred_at
     parent.payload.primary_state = 'idle'
@@ -192,11 +204,12 @@ export async function scan({
   }
   const active = new Set()
   const rows = new Map()
+  const lastActive = previous?.configDir === configDir ? previous.active : new Set()
   for (const row of result) {
     const { sessionId, status, state } = row
     if (!sessionId) continue
     if (status || state === 'working' || state === 'blocked') active.add(sessionId)
-    else if (previous?.configDir !== configDir || !previous.active.has(sessionId) || active.has(sessionId)) continue
+    else if (!lastActive.has(sessionId) || active.has(sessionId)) continue
     rows.set(sessionId, row)
   }
   const members = await teamMembers(configDir)

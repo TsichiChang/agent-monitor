@@ -76,6 +76,34 @@ function latestTurnQuery(history) {
   `)
 }
 
+function applyRolloutLine(turn, threadId, line) {
+  if (!line.trimEnd().endsWith('}')) throw new Error('Incomplete Codex Rollout')
+  if (!line.includes('"session_meta"') && !line.includes('"event_msg"')) return turn
+  const { type, timestamp: at, payload } = parseRecord(line)
+  if (type === 'session_meta') {
+    if (payload?.id !== threadId) throw new Error('Mismatched Codex Rollout')
+    return turn ?? { status: 'initialized', at }
+  }
+  if (type !== 'event_msg') return turn
+  const event = payload?.type
+  if (event === 'task_started' || event === 'turn_started') {
+    return { status: 'inProgress', turn_id: payload.turn_id, at, started_at: payload.started_at }
+  }
+  if (turn?.status === 'inProgress' && turn.turn_id && payload.turn_id && turn.turn_id !== payload.turn_id) {
+    return turn
+  }
+  if (event === 'task_complete' || event === 'turn_complete') {
+    return {
+      status: payload.error ? 'failed' : 'completed', at, error: payload.error,
+      started_at: payload.started_at, completed_at: payload.completed_at,
+    }
+  }
+  if (event === 'turn_aborted') {
+    return { status: 'interrupted', at, interrupted: payload.reason === 'interrupted' }
+  }
+  return turn
+}
+
 async function latestTurn(row, query) {
   let turn = row.history_mode !== 'legacy' ? query?.get(row.id) : undefined
   if (turn?.error_json) turn.error = parseRecord(turn.error_json)
@@ -89,25 +117,7 @@ async function latestTurn(row, query) {
     const start = turn?.cursor > 0 && turn.cursor <= size ? turn.cursor : 0
     if (start === size) return turn
     for await (const line of file.readLines({ start, end: size - 1 })) {
-      if (!line.trimEnd().endsWith('}')) throw new Error('Incomplete Codex Rollout')
-      if (!line.includes('"session_meta"') && !line.includes('"event_msg"')) continue
-      const { type, timestamp: at, payload } = parseRecord(line)
-      if (type === 'session_meta') {
-        if (payload?.id !== row.id) throw new Error('Mismatched Codex Rollout')
-        turn ??= { status: 'initialized', at }
-      }
-      if (type !== 'event_msg') continue
-      const event = payload?.type
-      if (event === 'task_started' || event === 'turn_started') {
-        turn = { status: 'inProgress', turn_id: payload.turn_id, at, started_at: payload.started_at }
-      } else if (turn?.status === 'inProgress' && turn.turn_id && payload.turn_id && turn.turn_id !== payload.turn_id) {
-        continue
-      } else if (event === 'task_complete' || event === 'turn_complete') {
-        turn = { status: payload.error ? 'failed' : 'completed', at, error: payload.error,
-          started_at: payload.started_at, completed_at: payload.completed_at }
-      } else if (event === 'turn_aborted') {
-        turn = { status: 'interrupted', at, interrupted: payload.reason === 'interrupted' }
-      }
+      turn = applyRolloutLine(turn, row.id, line)
     }
   } finally {
     await file.close()
@@ -137,55 +147,60 @@ function diskSnapshot(row, turn, pid, scannedAt, lifecycle = 'alive') {
   }
 }
 
+function readThread(query, id) {
+  const row = query.get(id)
+  if (!row || !instance(id)) throw new Error('Unindexed Codex writer')
+  if (row.source?.startsWith('{')) row.source = parseRecord(row.source)
+  return internal(row.source, row.threadSource) ? undefined : row
+}
+
+async function scanWriters(writers, state, history, scannedAt) {
+  const thread = state.prepare(`
+    SELECT t.id, t.rollout_path, t.source, t.thread_source AS threadSource, t.cwd, t.model,
+      t.cli_version AS cliVersion, t.updated_at, t.history_mode, e.parent_thread_id AS parentThreadId
+    FROM threads t LEFT JOIN thread_spawn_edges e ON t.id = e.child_thread_id WHERE t.id = ?
+  `)
+  const latest = history && latestTurnQuery(history)
+  const children = state.prepare(`
+    SELECT child_thread_id FROM thread_spawn_edges JOIN threads ON child_thread_id = id
+    WHERE parent_thread_id = ? AND status = 'closed' AND updated_at >= ?
+  `)
+  const messages = []
+  for (const [id, pid] of writers) {
+    const row = readThread(thread, id)
+    if (!row) continue
+    let turn
+    try {
+      turn = await latestTurn(row, latest)
+      messages.push(diskSnapshot(row, turn, pid, scannedAt))
+    } catch (error) {
+      error.unreadableTurn = instance(id)
+      throw error
+    }
+    // A closed edge contributes only errors still relevant to this turn.
+    if (!['inProgress', 'failed'].includes(turn.status) || !turn.started_at) continue
+    for (const { child_thread_id } of children.all(id, turn.started_at)) {
+      if (writers.has(child_thread_id)) continue
+      const child = readThread(thread, child_thread_id)
+      if (!child) continue
+      const failed = latest?.get(child.id)
+      if (failed?.status !== 'failed' || !(failed.completed_at > turn.started_at)) continue
+      if (failed.error_json) failed.error = parseRecord(failed.error_json)
+      messages.push(diskSnapshot(child, failed, undefined, scannedAt, 'ended'))
+    }
+  }
+  return messages
+}
+
 export async function scan({ home = profileDirectory('codex') } = {}) {
   const scannedAt = new Date().toISOString()
   const writers = await activeWriters(home)
   const state = openReadOnlyDatabase(join(home, 'state_5.sqlite'))
   let history
   try {
-    const thread = state.prepare(`
-      SELECT t.id, t.rollout_path, t.source, t.thread_source AS threadSource, t.cwd, t.model,
-        t.cli_version AS cliVersion, t.updated_at, t.history_mode, e.parent_thread_id AS parentThreadId
-      FROM threads t LEFT JOIN thread_spawn_edges e ON t.id = e.child_thread_id WHERE t.id = ?
-    `)
     const path = join(home, 'thread_history_1.sqlite')
     if (existsSync(path)) history = openReadOnlyDatabase(path)
-    const latest = history && latestTurnQuery(history)
-    const children = state.prepare(`
-      SELECT child_thread_id FROM thread_spawn_edges JOIN threads ON child_thread_id = id
-      WHERE parent_thread_id = ? AND status = 'closed' AND updated_at >= ?
-    `)
-    function readThread(id) {
-      const row = thread.get(id)
-      if (!row || !instance(id)) throw new Error('Unindexed Codex writer')
-      if (row.source?.startsWith('{')) row.source = parseRecord(row.source)
-      return internal(row.source, row.threadSource) ? undefined : row
-    }
-    const messages = []
-    for (const [id, pid] of writers) {
-      const row = readThread(id)
-      if (!row) continue
-      let turn
-      try {
-        turn = await latestTurn(row, latest)
-        messages.push(diskSnapshot(row, turn, pid, scannedAt))
-      } catch (error) {
-        error.unreadableTurn = instance(id)
-        throw error
-      }
-      // A closed edge contributes only errors still relevant to this turn.
-      if (!['inProgress', 'failed'].includes(turn.status) || !turn.started_at) continue
-      for (const { child_thread_id } of children.all(id, turn.started_at)) {
-        if (writers.has(child_thread_id)) continue
-        const child = readThread(child_thread_id)
-        if (!child) continue
-        const failed = latest?.get(child.id)
-        if (failed?.status !== 'failed' || !(failed.completed_at > turn.started_at)) continue
-        if (failed.error_json) failed.error = parseRecord(failed.error_json)
-        messages.push(diskSnapshot(child, failed, undefined, scannedAt, 'ended'))
-      }
-    }
-    return messages
+    return await scanWriters(writers, state, history, scannedAt)
   } finally {
     state.close()
     history?.close()

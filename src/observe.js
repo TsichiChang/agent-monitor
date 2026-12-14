@@ -16,23 +16,26 @@ async function watch(adapter, source, signal) {
     snapshots: () => current,
     canHeartbeat: () => current !== undefined,
   })
+
+  async function refresh() {
+    try {
+      current = await scan(adapter)
+    } catch (error) {
+      // Report a gap once, then let the lease expire until a complete scan succeeds.
+      const previous = current?.find(message => message.instance_id === error.unreadableTurn)
+      current = undefined
+      if (!previous) return
+      const blind_spots = [...previous.payload.blind_spots, 'turn_boundary']
+      const payload = { ...previous.payload, confidence: 'inferred', blind_spots }
+      return connection.sync([{ ...previous, payload }], 'partial')
+    }
+    connection.sync(current)
+  }
+
   try {
     while (!signal.aborted) {
       await delay(5000, undefined, { signal })
-      try {
-        current = await scan(adapter)
-      } catch (error) {
-        // Signal the gap once. Until a complete scan succeeds, let old leases expire.
-        const previous = current?.find(message => message.instance_id === error.unreadableTurn)
-        current = undefined
-        if (previous) {
-          const blind_spots = [...previous.payload.blind_spots, 'turn_boundary']
-          const payload = { ...previous.payload, confidence: 'inferred', blind_spots }
-          connection.sync([{ ...previous, payload }], 'partial')
-        }
-        continue
-      }
-      connection.sync(current)
+      await refresh()
     }
   } finally {
     await connection.close()
@@ -43,7 +46,7 @@ async function mirror(adapter, source, signal) {
   let coverageLost = false
   const createObserver = source.harness === 'codex' ? adapter.createDaemonObserver : adapter.createAcpObserver
   const observer = createObserver({ onCoverageLost() { coverageLost = true } })
-  const connection = createPersistent(source, { snapshots: () => observer.snapshots() })
+  const connection = createPersistent(source, { snapshots: observer.snapshots })
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity, signal })
   try {
     for await (const line of input) {

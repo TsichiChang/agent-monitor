@@ -69,10 +69,16 @@ export function createDaemonObserver({ complete = true, onCoverageLost } = {}) {
     const unknownQuestion = missing(question)
     if (complete && unknownApproval) blind_spots.push('approval_state')
     if (complete && unknownQuestion) blind_spots.push('user_question')
-    if (blockers.length || unknownApproval || unknownQuestion) {
+    if (blockers.length) {
       payload.primary_state = 'waiting_input'
-      payload.reason = blockers.at(-1)?.kind ?? (unknownApproval ? 'unknown' : 'user_question')
-      if (!blockers.length && !unknownApproval) payload.confidence = 'inferred'
+      payload.reason = blockers.at(-1).kind
+    } else if (unknownApproval) {
+      payload.primary_state = 'waiting_input'
+      payload.reason = 'unknown'
+    } else if (unknownQuestion) {
+      payload.primary_state = 'waiting_input'
+      payload.reason = 'user_question'
+      payload.confidence = 'inferred'
     }
     if (complete && !unknownApproval && !unknownQuestion && (entry.flags || blockers.length)) {
       payload.pending_blockers = blockers
@@ -134,17 +140,18 @@ export function createDaemonObserver({ complete = true, onCoverageLost } = {}) {
     return messages
   }
 
+  function failed(entry, error) {
+    resetTurn(entry)
+    const { kind, ...code } = failure(error)
+    entry.state = { primary_state: 'error', reason: kind, ...code }
+    return emit(entry, 'error.occurred', { kind, ...code, fatal: false })
+  }
+
   function observeTurn(entry, { method, params }) {
-    function failed(error) {
-      resetTurn(entry)
-      const { kind, ...code } = failure(error)
-      entry.state = { primary_state: 'error', reason: kind, ...code }
-      return emit(entry, 'error.occurred', { kind, ...code, fatal: false })
-    }
     if (method === 'error') {
       if (typeof params.willRetry !== 'boolean') return []
       if (entry.turn && entry.turn !== params.turnId) return []
-      if (!params.willRetry) return failed(params.error)
+      if (!params.willRetry) return failed(entry, params.error)
       const { kind, ...code } = failure(params.error)
       entry.state = { primary_state: 'working', reason: 'retrying' }
       return emit(entry, 'retry.started', code)
@@ -164,10 +171,10 @@ export function createDaemonObserver({ complete = true, onCoverageLost } = {}) {
     if (!['completed', 'interrupted', 'failed'].includes(turn.status)) return []
     const last = Array.isArray(turn.items) && turn.items.findLast(finalAnswer)
     const answer = finalAnswer(last) ?? entry.answer
-    resetTurn(entry)
     entry.turn = turn.id
     entry.settled = true
-    if (turn.status === 'failed') return failed(turn.error)
+    if (turn.status === 'failed') return failed(entry, turn.error)
+    resetTurn(entry)
     if (turn.status === 'interrupted') {
       entry.state = { primary_state: 'idle', reason: 'user_interrupted' }
       return emit(entry, 'turn.interrupted', payload)
@@ -177,8 +184,26 @@ export function createDaemonObserver({ complete = true, onCoverageLost } = {}) {
     return emit(entry, 'turn.ended', payload)
   }
 
+  function updateChildren(parent, tool, receivers) {
+    const messages = []
+    for (const child of receivers) {
+      const instance_id = instance(child)
+      if (tool === 'spawnAgent') {
+        const link = { parent_instance_id: parent, link_confidence: 'explicit' }
+        const target = cached(child)
+        target.details.topology = { ...target.details.topology, ...link }
+        threads.set(child, target)
+        messages.push({ type: 'topology.linked', instance_id, payload: link })
+      } else if (tool === 'closeAgent') {
+        threads.delete(child)
+        messages.push({ type: 'instance.ended', instance_id, payload: { reason: 'exited' } })
+      }
+    }
+    return messages
+  }
+
   function observeItem(entry, { method, params }) {
-    const { id, instance_id } = entry
+    const { instance_id } = entry
     const { turnId } = params
     const item = method === 'thread/compacted' ? { type: 'contextCompaction' } : params.item
     if (!text(item?.type) || entry.settled || (entry.turn && entry.turn !== turnId)) return []
@@ -186,74 +211,83 @@ export function createDaemonObserver({ complete = true, onCoverageLost } = {}) {
     if (retrying || entry.state?.primary_state !== 'working') entry.state = { primary_state: 'working' }
     const started = method === 'item/started'
     const collab = item.type === 'collabAgentToolCall'
+    if (item.type === 'contextCompaction') {
+      entry.state = { primary_state: 'working', reason: started ? 'compacting' : 'running' }
+      return emit(entry, started ? 'compact.started' : 'compact.ended', {})
+    }
     const receivers = collab && Array.isArray(item.receiverThreadIds)
-      ? item.receiverThreadIds.filter(child => instance(child) && child !== id && !ignored.has(child)) : []
-    if (item.type === 'contextCompaction' || (collab && item.tool === 'wait')) {
-      const compact = item.type === 'contextCompaction'
-      const phase = compact ? 'compact' : 'subagent_wait'
-      const reason = compact ? 'compacting' : 'waiting_subagent'
-      entry.state = { primary_state: 'working', reason: started ? reason : 'running' }
-      return emit(entry, phase + (started ? '.started' : '.ended'),
-        receivers.length ? { child_instance_ids: receivers.map(instance) } : {})
+      ? item.receiverThreadIds.filter(child => instance(child) && child !== entry.id && !ignored.has(child)) : []
+    if (collab && item.tool === 'wait') {
+      entry.state = { primary_state: 'working', reason: started ? 'waiting_subagent' : 'running' }
+      const payload = receivers.length ? { child_instance_ids: receivers.map(instance) } : {}
+      return emit(entry, started ? 'subagent_wait.started' : 'subagent_wait.ended', payload)
     }
     if (!started && finalAnswer(item)) entry.answer = item.text
     const payload = turnFields(turnId)
     if (['commandExecution', 'fileChange', 'webSearch'].includes(item.type)) payload.tool_name = item.type
-    if ((collab || item.type === 'mcpToolCall' || item.type === 'dynamicToolCall') && text(item.tool)) {
+    if (['collabAgentToolCall', 'mcpToolCall', 'dynamicToolCall'].includes(item.type) && text(item.tool)) {
       payload.tool_name = item.tool
     }
     const messages = emit(entry, 'turn.activity', payload)
     if (retrying) messages.unshift({ type: 'retry.ended', instance_id, payload: {} })
-    if (!started && item.status === 'completed') {
-      for (const child of receivers) {
-        if (item.tool === 'spawnAgent') {
-          const link = { parent_instance_id: instance_id, link_confidence: 'explicit' }
-          const target = cached(child)
-          target.details.topology = { ...target.details.topology, ...link }
-          threads.set(child, target)
-          messages.push({ type: 'topology.linked', instance_id: instance(child), payload: link })
-        } else if (item.tool === 'closeAgent') {
-          threads.delete(child)
-          messages.push({ type: 'instance.ended', instance_id: instance(child), payload: { reason: 'exited' } })
-        }
-      }
+    if (collab && !started && item.status === 'completed') {
+      messages.push(...updateChildren(instance_id, item.tool, receivers))
     }
     return messages
   }
 
-  function observeRequest(entry, input) {
-    const { method, params } = input
-    const { id, instance_id } = entry
+  function observeRequest(entry, { id, method, params }) {
     const kind = requestKind(method, params)
-    if (kind) {
-      const key = requestKey(input.id, method, params)
-      if (!key || entry.requests.has(key)) return []
-      const flag = method === 'item/tool/requestUserInput' ? question : approval
+    if (!kind) return []
+    const key = requestKey(id, method, params)
+    if (!key || entry.requests.has(key)) return []
+    const flag = method === 'item/tool/requestUserInput' ? question : approval
+    if (kind === 'optional') {
+      entry.requests.set(key, { flag })
       save(entry)
-      if (kind === 'optional') {
-        entry.requests.set(key, { flag })
-        return entry.flags?.has(question) ? [snapshot(entry)] : []
-      }
-      const blocker = {
-        kind, blocker_id: 'codex:' + hash('sha256', JSON.stringify([epoch, id, key]))
-      }
-      entry.state ??= { primary_state: 'working' }
-      entry.requests.set(key, { flag, blocker })
-      return [{ type: 'hitl.requested', instance_id, payload: blocker }]
+      return entry.flags?.has(question) ? [snapshot(entry)] : []
     }
-    if (method === 'serverRequest/resolved') {
-      const key = requestKey(params.requestId)
-      const pending = entry.requests.get(key)
-      if (!pending) return []
+    const blocker_id = 'codex:' + hash('sha256', JSON.stringify([epoch, entry.id, key]))
+    const blocker = { kind, blocker_id }
+    entry.state ??= { primary_state: 'working' }
+    entry.requests.set(key, { flag, blocker })
+    return emit(entry, 'hitl.requested', blocker)
+  }
+
+  function resolveRequest(entry, requestId) {
+    const key = requestKey(requestId)
+    const pending = entry.requests.get(key)
+    if (!pending) return []
+    entry.requests.delete(key)
+    entry.flags?.delete(pending.flag)
+    if (!pending.blocker) {
       save(entry)
-      entry.requests.delete(key)
-      entry.flags?.delete(pending.flag)
-      if (pending.blocker) {
-        return [{ type: 'hitl.resolved', instance_id,
-          payload: { blocker_id: pending.blocker.blocker_id, resolution: 'unknown' } }]
-      }
+      return []
     }
+    return emit(entry, 'hitl.resolved', { blocker_id: pending.blocker.blocker_id, resolution: 'unknown' })
+  }
+
+  // A delayed thread/read can still supply missing metadata or an explicit parent.
+  function backfill(entry, thread) {
+    const { metadata, topology } = threadDetails(thread)
+    const addedParent = topology?.parent_instance_id && !entry.details.topology?.parent_instance_id
+    if (metadata) entry.details.metadata = { ...metadata, ...entry.details.metadata }
+    if (topology) entry.details.topology = { ...topology, ...entry.details.topology }
+    if (addedParent) return [{ type: 'topology.linked', instance_id: entry.instance_id, payload: topology }]
     return []
+  }
+
+  function latestTurn(entry, result) {
+    if (entry.state?.primary_state !== 'idle' || !Array.isArray(result?.data)) return []
+    const [latest] = result.data
+    if (!text(latest?.id, 128) || (entry.turn && entry.turn !== latest.id)) return []
+    const state = turnState(latest)
+    if (!state) return []
+    entry.turn = latest.id
+    entry.state = state
+    entry.settled = latest.status !== 'inProgress'
+    save(entry, timestamp(latest.completedAt ?? latest.startedAt))
+    return [snapshot(entry)]
   }
 
   function observe(input) {
@@ -265,11 +299,11 @@ export function createDaemonObserver({ complete = true, onCoverageLost } = {}) {
       }
       return []
     }
-    const query = !method && queries.get(input?.id)
-    if (query) queries.delete(input.id)
-    const result = !method && input?.result
+    const queryThread = method ? undefined : queries.get(input?.id)
+    if (queryThread) queries.delete(input.id)
+    const result = method ? undefined : input?.result
     const thread = method === 'thread/started' ? params?.thread : result?.thread
-    const id = thread?.id ?? params?.threadId ?? query
+    const id = thread?.id ?? params?.threadId ?? queryThread
     const instance_id = instance(id)
     if (!instance_id) return []
     if (thread && internal(thread.source, thread.threadSource)) {
@@ -279,37 +313,18 @@ export function createDaemonObserver({ complete = true, onCoverageLost } = {}) {
     if (ignored.has(id)) return []
     const entry = cached(id)
     const updatedAt = timestamp(thread?.updatedAt)
-    if (result && updatedAt && entry.at && updatedAt < entry.at && entry.state) {
-      // A delayed thread/read can still supply missing metadata or an explicit parent.
-      const details = threadDetails(thread)
-      const addedParent = details.topology?.parent_instance_id && !entry.details.topology?.parent_instance_id
-      if (details.metadata) entry.details.metadata = { ...details.metadata, ...entry.details.metadata }
-      if (details.topology) entry.details.topology = { ...details.topology, ...entry.details.topology }
-      if (addedParent) return [{ type: 'topology.linked', instance_id, payload: details.topology }]
-      return []
+    if (result && entry.state && updatedAt && updatedAt < entry.at) return backfill(entry, thread)
+    if (method === 'thread/closed') {
+      threads.delete(id)
+      return [{ type: 'instance.ended', instance_id, payload: { reason: 'exited' } }]
     }
     const status = thread?.status ?? (method === 'thread/status/changed' && params?.status)
-    if (method === 'thread/closed' || status?.type === 'notLoaded') {
-      const removed = threads.delete(id)
-      if (method === 'thread/closed') {
-        return [{ type: 'instance.ended', instance_id, payload: { reason: 'exited' } }]
-      }
-      if (removed) onCoverageLost?.()
+    if (status?.type === 'notLoaded') {
+      if (threads.delete(id)) onCoverageLost?.()
       return []
     }
 
-    if (query) {
-      const latest = Array.isArray(result?.data) && result.data[0]
-      const state = turnState(latest)
-      if (!state || !entry.state || !text(latest.id, 128) ||
-          (entry.turn && entry.turn !== latest.id) || entry.state.primary_state !== 'idle') return []
-      entry.turn = latest.id
-      entry.state = state
-      entry.settled = latest.status !== 'inProgress'
-      save(entry, timestamp(latest.completedAt ?? latest.startedAt))
-      return [snapshot(entry)]
-    }
-
+    if (queryThread) return latestTurn(entry, result)
     if (thread || status) return observeStatus(entry, thread, status, method === 'thread/started', updatedAt)
     if (method === 'turn/started' || method === 'turn/completed' || method === 'error') {
       return observeTurn(entry, input)
@@ -317,6 +332,7 @@ export function createDaemonObserver({ complete = true, onCoverageLost } = {}) {
     if (method === 'item/started' || method === 'item/completed' || method === 'thread/compacted') {
       return observeItem(entry, input)
     }
+    if (method === 'serverRequest/resolved') return resolveRequest(entry, params.requestId)
     return observeRequest(entry, input)
   }
 
