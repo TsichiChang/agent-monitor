@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { scopedId, text } from './host.js'
 
-const humanKinds = ['user_question', 'auth_or_trust', 'permission_approval']
+const HUMAN_KINDS = new Set(['user_question', 'auth_or_trust', 'permission_approval'])
+const KNOWN_RESOLUTIONS = new Set(['approved', 'denied', 'answered', 'dismissed'])
 
 function dialogKind(method) {
   if (method === 'confirm') return 'permission_approval'
-  if (['select', 'input', 'editor'].includes(method)) return 'user_question'
+  if (method === 'select' || method === 'input' || method === 'editor') return 'user_question'
 }
 
 function rpcRequest(event) {
@@ -13,7 +14,7 @@ function rpcRequest(event) {
   if (!kind || !text(event.id)) return
   return {
     blocker_id: scopedId('rpc:', event.id),
-    kind: humanKinds.includes(event.purpose) ? event.purpose : kind,
+    kind: HUMAN_KINDS.has(event.purpose) ? event.purpose : kind,
   }
 }
 
@@ -35,7 +36,7 @@ export class Prompts {
   #coverage = 'partial'
 
   constructor(mode, hasUI) {
-    this.#canObserveDialogs = hasUI && ['tui', 'rpc'].includes(mode)
+    this.#canObserveDialogs = Boolean(hasUI) && (mode === 'tui' || mode === 'rpc')
   }
 
   get hasHostList() {
@@ -77,7 +78,7 @@ export class Prompts {
       this.#number++
       this.#dialog = this.#generation + '-q' + this.#number
       blocker = { blocker_id: this.#dialog, kind }
-    } else if (event.type === 'human_prompt' && text(event.id) && humanKinds.includes(event.kind)) {
+    } else if (event.type === 'human_prompt' && text(event.id) && HUMAN_KINDS.has(event.kind)) {
       blocker = { blocker_id: scopedId('host:', event.id), kind: event.kind }
     } else if (event.type === 'extension_ui_request' && event.human === true) {
       blocker = rpcRequest(event)
@@ -98,9 +99,8 @@ export class Prompts {
       resolution = 'unknown'
     } else if (event.type === 'human_prompt_end' && text(event.id)) {
       blocker_id = scopedId('host:', event.id)
-      const known = ['approved', 'denied', 'answered', 'dismissed'].includes(event.resolution)
-      resolution = known ? event.resolution : 'unknown'
-    } else if (['extension_ui_closed', 'extension_ui_response'].includes(event.type) && text(event.id)) {
+      resolution = KNOWN_RESOLUTIONS.has(event.resolution) ? event.resolution : 'unknown'
+    } else if ((event.type === 'extension_ui_closed' || event.type === 'extension_ui_response') && text(event.id)) {
       blocker_id = scopedId('rpc:', event.id)
       resolution = rpcResolution(event)
     }

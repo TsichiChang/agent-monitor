@@ -1,30 +1,36 @@
 import { readFrame } from './schema.js'
-import { createInstance, iso, permits, reduce, transition } from './core/state.js'
+import { canApplyFrame, createInstance, reduce, toIso, transition } from './core/state.js'
 import { Topology } from './core/sessions.js'
 import { inOrder, Sources } from './core/sources.js'
 
-function active({ view }) {
+function isActive({ view }) {
   return view.lifecycle === 'alive' && view.primary_state !== 'stale'
+}
+
+function hasActiveLease(node) {
+  return node.sources.values().some(Boolean)
 }
 
 function sameProcess(a, b) {
   return a?.pid === b.pid && a.started_at === b.started_at
 }
 
-function seen(node, now) {
+function markSeen(node, now) {
   node.lastSeen = now
-  node.view.last_seen_at = iso(now)
+  node.view.last_seen_at = toIso(now)
 }
 
 // Expired sources keep their adapter IDs for the next full sync.
 function expireLeases(node, now) {
-  let lastExpiry
-  for (const [id, connection] of node.sources) {
+  let latestExpiry
+  for (const [adapterId, connection] of node.sources) {
     if (!connection || connection.expires > now) continue
-    node.sources.set(id, undefined)
-    lastExpiry = Math.max(lastExpiry ?? -Infinity, connection.expires)
+    node.sources.set(adapterId, undefined)
+    if (latestExpiry === undefined || connection.expires > latestExpiry) {
+      latestExpiry = connection.expires
+    }
   }
-  return lastExpiry
+  return latestExpiry
 }
 
 // All deadlines use receipt time. Only state and ordering use the Adapter's occurred_at.
@@ -41,18 +47,35 @@ export class MonitorCore {
   #timeouts
 
   constructor({
-    now = Date.now, onChange, classify, probe = () => undefined,
-    classifierTimeoutMs = 5000, mergeBufferMs = 500, probeIntervalMs = 10_000,
-    unprotectedTimeoutMs = 30 * 60_000, reconnectGraceMs = 5000, leaseMs,
-    endedRetentionMs = 15 * 60_000, staleRetentionMs = 30 * 60_000,
+    now = Date.now,
+    onChange,
+    classify,
+    probe = () => undefined,
+    classifierTimeoutMs = 5000,
+    mergeBufferMs = 500,
+    probeIntervalMs = 10_000,
+    unprotectedTimeoutMs = 30 * 60_000,
+    reconnectGraceMs = 5000,
+    leaseMs,
+    endedRetentionMs = 15 * 60_000,
+    staleRetentionMs = 30 * 60_000,
   } = {}) {
     this.#now = now
     this.#onChange = onChange
     this.#classify = classify
     this.#probe = probe
-    this.#timeouts = { classifierTimeoutMs, probeIntervalMs, unprotectedTimeoutMs, reconnectGraceMs }
+    this.#timeouts = {
+      classifierTimeoutMs,
+      probeIntervalMs,
+      unprotectedTimeoutMs,
+      reconnectGraceMs,
+    }
     this.#sources = new Sources(this.#instances, { leaseMs })
-    this.#topology = new Topology(this.#instances, { mergeBufferMs, endedRetentionMs, staleRetentionMs })
+    this.#topology = new Topology(this.#instances, {
+      mergeBufferMs,
+      endedRetentionMs,
+      staleRetentionMs,
+    })
   }
 
   record(counter) {
@@ -62,68 +85,110 @@ export class MonitorCore {
   ingest(input, connectionId = 'default') {
     const { frame, error } = readFrame(input)
     if (error) return this.record(error)
+
     const now = this.#now()
     const source = this.#sources.receive(frame, connectionId, now)
     if (!source) return
+
     const { instance_id, adapter_id, occurred_at, type, payload } = frame
-    if (!instance_id) return this.#control(frame, connectionId, source.connection, now)
+    if (!instance_id) return this.#handleControlFrame(frame, connectionId, source.connection, now)
 
     const node = this.#instances.get(instance_id) ?? createInstance(frame)
-    const link = type === 'topology.linked'
-    const updatesState = !link && permits(node.view, frame) && inOrder(node, frame, source)
-    this.#sources.observe(node, frame, source, updatesState)
-    // Late snapshots and startup events may still fill gaps in the instance record.
-    const backfill = !link && !updatesState
-    if (backfill && type !== 'state.snapshot' && type !== 'instance.started') return
+    const isTopologyLink = type === 'topology.linked'
+    const canUpdateState = !isTopologyLink &&
+      canApplyFrame(node.view, frame) &&
+      inOrder(node, frame, source)
+
+    this.#sources.observe(node, frame, source, canUpdateState)
+
+    // Late snapshots and startup events may still fill metadata or topology gaps.
+    const isBackfill = !isTopologyLink && !canUpdateState
+    if (isBackfill && type !== 'state.snapshot' && type !== 'instance.started') return
 
     this.#instances.set(instance_id, node)
     this.revision++
-    const time = Date.parse(occurred_at)
-    const topology = link ? payload : payload.topology
-    if (topology && !this.#topology.link(node, topology, time, now, backfill)) this.record('cycle_rejected')
-    this.#metadata(node, frame, backfill, now)
-    if (backfill) return
+
+    const eventTime = Date.parse(occurred_at)
+    const topology = isTopologyLink ? payload : payload.topology
+    if (topology && !this.#topology.link(node, topology, eventTime, now, isBackfill)) {
+      this.record('cycle_rejected')
+    }
+    this.#mergeMetadata(node, frame, isBackfill, now)
+    if (isBackfill) return
 
     if (!node.sources.has(adapter_id)) node.sources.set(adapter_id, undefined)
     node.graceUntil = undefined
-    seen(node, now)
-    if (link) return
+    markSeen(node, now)
+    if (isTopologyLink) return
+
     const excerpt = payload.last_assistant_excerpt
-    const classify = this.#classify && excerpt?.trim() && !payload.skip_classifier
-    const target = reduce(node, frame, classify)
-    if (!classify) return this.#apply(node, target, now, time)
+    const shouldClassify = Boolean(this.#classify && excerpt?.trim() && !payload.skip_classifier)
+    const target = reduce(node, frame, shouldClassify)
+    if (!shouldClassify) return this.#applyTransition(node, target, now, eventTime)
 
     // onChange can start another turn before the classifier is called.
-    const token = { generation: node.view.turn_generation, deadline: now + this.#timeouts.classifierTimeoutMs }
+    const token = {
+      generation: node.view.turn_generation,
+      deadline: now + this.#timeouts.classifierTimeoutMs,
+    }
     node.classification = token
-    this.#apply(node, target, now, time)
+    this.#applyTransition(node, target, now, eventTime)
     if (node.classification === token) this.#startClassification(node, excerpt, token)
   }
 
-  #control(frame, id, connection, now) {
-    switch (frame.type) {
-      case 'adapter.bye':
-        return this.eof(id)
-      case 'adapter.heartbeat':
-        if (!connection) return
-        for (const node of this.#instances.values()) {
-          if (node.sources.get(frame.adapter_id) === connection && active(node)) seen(node, now)
-        }
-        return
-      case 'adapter.sync_start':
-        return this.#sources.begin(frame, id)
-      case 'adapter.sync_end':
-        return this.#endSync(frame, id, now)
+  eof(connectionId = 'default') {
+    const now = this.#now()
+    for (const node of this.#sources.disconnect(connectionId)) {
+      this.#handleSourceLoss(node, now, 'adapter_disconnected')
     }
   }
 
-  #endSync(frame, id, now) {
-    const batch = this.#sources.end(frame, id)
+  tick() {
+    const now = this.#now()
+    if (this.#topology.consumeArchiveDue(now)) this.revision++
+
+    for (const node of this.#instances.values()) {
+      if (node.bufferUntil && node.bufferUntil <= now) this.#releaseBuffer(node)
+      if (isActive(node)) this.#tickInstance(node, now)
+    }
+  }
+
+  snapshot() {
+    const now = this.#now()
+    return structuredClone({
+      schema_version: '1.0',
+      captured_at: toIso(now),
+      sessions: this.#topology.sessions(now),
+    })
+  }
+
+  #handleControlFrame(frame, connectionId, connection, now) {
+    switch (frame.type) {
+      case 'adapter.bye':
+        return this.eof(connectionId)
+      case 'adapter.heartbeat':
+        if (!connection) return
+        for (const node of this.#instances.values()) {
+          if (node.sources.get(frame.adapter_id) === connection && isActive(node)) {
+            markSeen(node, now)
+          }
+        }
+        return
+      case 'adapter.sync_start':
+        return this.#sources.beginSync(frame, connectionId)
+      case 'adapter.sync_end':
+        return this.#endSync(frame, connectionId, now)
+    }
+  }
+
+  #endSync(frame, connectionId, now) {
+    const batch = this.#sources.endSync(frame, connectionId)
     if (!batch) return
+
     for (const node of batch.snapshots) this.#releaseBuffer(node)
     for (const node of batch.missing) {
       node.sources.delete(frame.adapter_id)
-      this.#lost(node, now, 'process_lost')
+      this.#handleSourceLoss(node, now, 'process_lost')
     }
   }
 
@@ -133,79 +198,95 @@ export class MonitorCore {
     this.revision++
   }
 
-  #metadata(node, { type, adapter_id, payload }, backfill, now) {
+  #mergeMetadata(node, { type, adapter_id, payload }, isBackfill, now) {
     if (type === 'instance.started' && node.order?.adapter_id === adapter_id) {
       const spots = payload.blind_spots ?? []
       node.declaration = { adapter_id, spots }
-      if (backfill) node.view.blind_spots = [...new Set([...node.view.blind_spots, ...spots])]
+      if (isBackfill) {
+        node.view.blind_spots = [...new Set([...node.view.blind_spots, ...spots])]
+      }
     }
-    const inferred = payload.confidence === 'inferred'
+
+    const isInferred = payload.confidence === 'inferred'
     function assign(target, key, value) {
-      const upgrade = !inferred && node.inferred.has(key)
-      if (backfill && target[key] != null && !upgrade) return false
+      const upgradesInferred = !isInferred && node.inferred.has(key)
+      if (isBackfill && target[key] != null && !upgradesInferred) return false
       target[key] = value
-      if (inferred) node.inferred.add(key)
+      if (isInferred) node.inferred.add(key)
       else node.inferred.delete(key)
       return true
     }
+
     for (const [key, value] of Object.entries(payload.metadata ?? {})) {
       assign(node.view.metadata, key, value)
     }
+
     const { process } = payload
     if (!process || sameProcess(node.deadProcess, process)) return
-    const old = node.view.process
+    const previous = node.view.process
     if (!assign(node.view, 'process', process)) return
-    if (sameProcess(old, process) && old.shared === process.shared) return
+    if (sameProcess(previous, process) && previous.shared === process.shared) return
+
     node.exclusiveAlive = false
     node.nextProbe = now + this.#timeouts.probeIntervalMs
   }
 
   #startClassification(node, excerpt, token) {
-    const finish = outcome => {
+    const complete = outcome => {
       if (node.classification !== token || node.view.turn_generation !== token.generation) return
-      this.#finish(node, this.#now(), outcome)
+      this.#finishClassification(node, this.#now(), outcome)
     }
+
     let result
     try {
-      result = this.#classify(excerpt, { instance_id: node.view.instance_id, turn_generation: token.generation })
+      result = this.#classify(excerpt, {
+        instance_id: node.view.instance_id,
+        turn_generation: token.generation,
+      })
     } catch {
-      return finish()
+      return complete()
     }
-    if (typeof result?.then === 'function') result.then(finish, () => finish())
-    else finish(result)
+
+    if (typeof result?.then === 'function') result.then(complete, () => complete())
+    else complete(result)
   }
 
-  #finish(node, now, outcome) {
-    const waiting = outcome === 'waiting_input' && now < node.classification.deadline
+  #finishClassification(node, now, outcome) {
+    const isWaitingInput = outcome === 'waiting_input' && now < node.classification.deadline
     node.classification = undefined
     this.revision++
-    this.#apply(node, waiting ? ['waiting_input', 'awaiting_reply'] : ['finished', 'turn_completed'], now)
+    const target = isWaitingInput
+      ? ['waiting_input', 'awaiting_reply']
+      : ['finished', 'turn_completed']
+    this.#applyTransition(node, target, now)
   }
 
-  #apply(node, target, now, time = now) {
-    if (!target || !transition(node, time, ...target)) return
+  #applyTransition(node, target, now, eventTime = now) {
+    if (!target || !transition(node, eventTime, ...target)) return
     node.changedAt = now
-    if (!active(node)) node.sources.clear()
-    else if (node.deadProcess && sameProcess(node.view.process, node.deadProcess)) node.view.process = null
+    if (!isActive(node)) {
+      node.sources.clear()
+    } else if (node.deadProcess && sameProcess(node.view.process, node.deadProcess)) {
+      node.view.process = null
+    }
     this.#onChange?.()
   }
 
-  eof(connectionId = 'default') {
-    const now = this.#now()
-    for (const node of this.#sources.disconnect(connectionId)) this.#lost(node, now, 'adapter_disconnected')
-  }
-
-  #lost(node, now, reason, deadline = now) {
-    if (!active(node) || node.sources.values().some(Boolean)) return
+  #handleSourceLoss(node, now, reason, lostAt = now) {
+    if (!isActive(node) || hasActiveLease(node)) return
     if (this.#checkProcess(node, now) === false || node.exclusiveAlive) return
+
     if (reason === 'adapter_disconnected' && this.#timeouts.reconnectGraceMs > 0) {
       node.graceUntil = now + this.#timeouts.reconnectGraceMs
-    } else this.#stale(node, deadline, reason)
+    } else {
+      this.#markStale(node, lostAt, reason)
+    }
   }
 
   #checkProcess(node, now) {
     const fingerprint = node.view.process
     if (!fingerprint) return
+
     node.nextProbe = now + this.#timeouts.probeIntervalMs
     const alive = this.#probe(fingerprint)
     node.exclusiveAlive = alive && !fingerprint.shared
@@ -218,57 +299,46 @@ export class MonitorCore {
       other.deadProcess = process
       other.exclusiveAlive = false
       other.nextProbe = undefined
-      if (active(other)) this.#stale(other, now, 'process_lost')
+      if (isActive(other)) this.#markStale(other, now, 'process_lost')
     }
     return false
   }
 
-  #stale(node, now, reason) {
+  #markStale(node, now, reason) {
     node.classification = undefined
     this.revision++
-    this.#apply(node, ['stale', reason], now)
-  }
-
-  tick() {
-    const now = this.#now()
-    if (this.#topology.nextArchive <= now) {
-      this.#topology.nextArchive = Infinity
-      this.revision++
-    }
-    for (const node of this.#instances.values()) {
-      if (node.bufferUntil <= now) this.#releaseBuffer(node)
-      if (active(node)) this.#tickInstance(node, now)
-    }
+    this.#applyTransition(node, ['stale', reason], now)
   }
 
   #tickInstance(node, now) {
-    const expired = expireLeases(node, now)
-    const leased = node.sources.values().some(Boolean)
+    const expiredAt = expireLeases(node, now)
+    const leased = hasActiveLease(node)
+
     // When a tick crosses both deadlines, finish classification only if it was due first.
-    const lossAt = leased ? Infinity : node.graceUntil ?? expired ?? Infinity
-    const deadline = node.classification?.deadline
-    if (deadline <= now && deadline <= lossAt) this.#finish(node, deadline)
+    const lossAt = leased ? Infinity : node.graceUntil ?? expiredAt ?? Infinity
+    const classifyDeadline = node.classification?.deadline
+    if (classifyDeadline !== undefined && classifyDeadline <= now && classifyDeadline <= lossAt) {
+      this.#finishClassification(node, classifyDeadline)
+    }
 
     if (leased) return
-    if (expired !== undefined) return this.#lost(node, now, 'heartbeat_timeout', expired)
+    if (expiredAt !== undefined) return this.#handleSourceLoss(node, now, 'heartbeat_timeout', expiredAt)
+
     if (node.graceUntil !== undefined) {
-      if (node.graceUntil <= now) this.#stale(node, node.graceUntil, 'adapter_disconnected')
+      if (node.graceUntil <= now) this.#markStale(node, node.graceUntil, 'adapter_disconnected')
       return
     }
 
-    const timeout = node.lastSeen + this.#timeouts.unprotectedTimeoutMs
-    const silent = node.view.primary_state === 'working' && now >= timeout
-    const verifyBeforeTimeout = silent && node.view.process && !node.exclusiveAlive
-    if (node.nextProbe <= now || verifyBeforeTimeout) {
+    const unprotectedDeadline = node.lastSeen + this.#timeouts.unprotectedTimeoutMs
+    const isSilentWorking = node.view.primary_state === 'working' && now >= unprotectedDeadline
+    const shouldVerifyBeforeTimeout = isSilentWorking && node.view.process && !node.exclusiveAlive
+    const isProbeDue = node.nextProbe !== undefined && node.nextProbe <= now
+
+    if (isProbeDue || shouldVerifyBeforeTimeout) {
       if (this.#checkProcess(node, now) === false) return
     }
-    if (silent && !node.exclusiveAlive) this.#stale(node, timeout, 'heartbeat_timeout')
-  }
-
-  snapshot() {
-    const now = this.#now()
-    return structuredClone({
-      schema_version: '1.0', captured_at: iso(now), sessions: this.#topology.sessions(now),
-    })
+    if (isSilentWorking && !node.exclusiveAlive) {
+      this.#markStale(node, unprotectedDeadline, 'heartbeat_timeout')
+    }
   }
 }

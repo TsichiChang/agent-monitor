@@ -16,15 +16,23 @@ const commands = {
   scan: supported, watch: supported, mirror: ['codex', 'agy'],
 }
 
-async function readInput() {
+const MAX_STDIN_BYTES = 4 * 1024 * 1024
+
+function isValidInvocation() {
+  if (extra.length) return false
+  if (mode !== undefined && !(command === 'hook' && mode === '--sync')) return false
+  return Object.hasOwn(commands, command) && commands[command].includes(harness)
+}
+
+async function readInput(timeoutMs) {
   // Native hooks pipe one ready JSON object. Don't spend the socket budget on stalled stdin.
-  const timer = setTimeout(() => process.exit(0), 10)
+  const timer = setTimeout(() => process.exit(0), timeoutMs)
   try {
     let raw = ''
     process.stdin.setEncoding('utf8')
     for await (const chunk of process.stdin) {
       raw += chunk
-      if (raw.length > 4 * 1024 * 1024) return
+      if (raw.length > MAX_STDIN_BYTES) return
     }
     return JSON.parse(raw)
   } finally {
@@ -36,20 +44,25 @@ async function forward() {
   // Allow for process startup and exit outside Node's performance clock.
   const budget = (harness === 'agy' || mode === '--sync' ? 50 : 200) - 16
   try {
-    const input = await readInput()
+    const input = await readInput(Math.min(50, Math.floor(budget / 3)))
     if (!input) return
-    const adapter = await import('../src/adapters/' + harness + '.js')
-    const status = command === 'statusline'
-    if (!status && harness === 'agy') {
+    const adapter = await import(`../src/adapters/${harness}.js`)
+    const isStatusLine = command === 'statusline'
+    if (!isStatusLine && harness === 'agy') {
       const reply = adapter.neutralResult(input)
       if (reply) console.log(JSON.stringify(reply))
     }
-    const messages = status ? adapter.statusLine(input) : adapter.hook(input)
+    const messages = isStatusLine ? adapter.statusLine(input) : adapter.hook(input)
     if (!messages.length) return
     // Async hooks can finish loading out of order. Anchor them at process start.
-    for (const message of messages) message.occurred_at ??= new Date(performance.timeOrigin).toISOString()
+    const startedAt = new Date(performance.timeOrigin).toISOString()
+    for (const message of messages) message.occurred_at ??= startedAt
     const { sendOnce } = await import('../src/transport.js')
-    const source = { harness, adapter_id: harness + '-' + command, source_kind: status ? 'poller' : 'hook' }
+    const source = {
+      harness,
+      adapter_id: `${harness}-${command}`,
+      source_kind: isStatusLine ? 'poller' : 'hook',
+    }
     const timeoutMs = Math.ceil(budget - performance.now())
     if (timeoutMs > 0) await sendOnce(source, messages, { timeoutMs })
   } catch {
@@ -59,10 +72,7 @@ async function forward() {
 
 async function main() {
   if (!command || command === '--help' || command === '-h') return console.log(usage)
-  if (extra.length || (mode !== undefined && !(command === 'hook' && mode === '--sync')) ||
-      !Object.hasOwn(commands, command) || !commands[command].includes(harness)) {
-    throw new Error(usage)
-  }
+  if (!isValidInvocation()) throw new Error(usage)
   if (command === 'serve') {
     const { serve } = await import('../src/serve.js')
     return serve()

@@ -4,6 +4,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { profileDirectory } from './adapters/profile.js'
 import { createPersistent, sendOnce } from './transport.js'
 
+const SCAN_TIMEOUT_MS = 200
+const WATCH_INTERVAL_MS = 5000
+const MIRROR_REFRESH_MS = 1000
+
 async function scan(adapter) {
   const started = new Date().toISOString()
   const snapshots = await adapter.scan()
@@ -34,7 +38,7 @@ async function watch(adapter, source, signal) {
 
   try {
     while (!signal.aborted) {
-      await delay(5000, undefined, { signal })
+      await delay(WATCH_INTERVAL_MS, undefined, { signal })
       await refresh()
     }
   } finally {
@@ -42,20 +46,21 @@ async function watch(adapter, source, signal) {
   }
 }
 
+async function createMirrorObserver(adapter, harness, onCoverageLost) {
+  if (harness === 'agy') {
+    const { createChildIndex } = await import('./adapters/agy/scan.js')
+    return adapter.createAcpObserver({ onCoverageLost, childIndex: createChildIndex() })
+  }
+  return adapter.createDaemonObserver({ onCoverageLost })
+}
+
 async function mirror(adapter, source, signal) {
   let coverageLost = false
-  const onCoverageLost = () => { coverageLost = true }
-  let observer
-  if (source.harness === 'agy') {
-    const { createChildIndex } = await import('./adapters/agy/scan.js')
-    observer = adapter.createAcpObserver({ onCoverageLost, childIndex: createChildIndex() })
-  } else {
-    observer = adapter.createDaemonObserver({ onCoverageLost })
-  }
+  const observer = await createMirrorObserver(adapter, source.harness, () => { coverageLost = true })
   const connection = createPersistent(source, { snapshots: observer.snapshots })
   const timer = observer.refresh && setInterval(() => {
     for (const message of observer.refresh()) connection.send(message)
-  }, 1000)
+  }, MIRROR_REFRESH_MS)
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity, signal })
   try {
     for await (const line of input) {
@@ -66,6 +71,7 @@ async function mirror(adapter, source, signal) {
         continue
       }
       for (const message of observer.observe(event)) connection.send(message)
+      // Re-sync after sending any events produced by the same line.
       if (coverageLost) {
         coverageLost = false
         connection.sync()
@@ -78,9 +84,11 @@ async function mirror(adapter, source, signal) {
 }
 
 export async function observe(command, harness) {
-  const adapter = await import('./adapters/' + harness + '.js')
-  const source = { harness, adapter_id: harness + '-' + command, source_kind: 'poller' }
-  if (command !== 'mirror') source.adapter_id += '-' + hash('sha256', profileDirectory(harness)).slice(0, 16)
+  const adapter = await import(`./adapters/${harness}.js`)
+  const source = { harness, adapter_id: `${harness}-${command}`, source_kind: 'poller' }
+  if (command !== 'mirror') {
+    source.adapter_id += `-${hash('sha256', profileDirectory(harness)).slice(0, 16)}`
+  }
   if (command === 'scan') {
     const snapshots = await scan(adapter)
     const batch = { sync_id: randomUUID(), reason: 'bootstrap', scope: 'full' }
@@ -88,7 +96,7 @@ export async function observe(command, harness) {
       { type: 'adapter.sync_start', payload: batch },
       ...snapshots,
       { type: 'adapter.sync_end', payload: { ...batch, snapshot_count: snapshots.length } },
-    ], { timeoutMs: 200 })
+    ], { timeoutMs: SCAN_TIMEOUT_MS })
     return
   }
 
@@ -98,7 +106,7 @@ export async function observe(command, harness) {
   try {
     if (command === 'mirror') {
       // A full replay covers only this host stream, even with several mirrors running.
-      source.adapter_id += '-' + process.pid
+      source.adapter_id += `-${process.pid}`
       source.source_kind = harness === 'codex' ? 'daemon' : 'acp'
       await mirror(adapter, source, controller.signal)
     } else {

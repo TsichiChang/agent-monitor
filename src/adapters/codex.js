@@ -1,5 +1,10 @@
 import { childTopology, instance, internal, metadata, text, turnFields } from './codex/common.js'
 
+const HOOK_BLIND_SPOTS = [
+  'approval_state', 'user_question', 'turn_boundary', 'transient_retry',
+  'background_tasks', 'process_liveness',
+]
+
 export function hook(input) {
   if (!input || input.review_only === true || internal(input.source, input.thread_source)) return []
   if (input.type === 'agent-turn-complete') {
@@ -20,11 +25,7 @@ export function hook(input) {
     case 'SessionStart':
     case 'SubagentStart': {
       if (input.source === 'compact') return []
-      const payload = {
-        ...metadata(input),
-        blind_spots: ['approval_state', 'user_question', 'turn_boundary', 'transient_retry',
-          'background_tasks', 'process_liveness']
-      }
+      const payload = { ...metadata(input), blind_spots: [...HOOK_BLIND_SPOTS] }
       if (child) {
         payload.topology = childTopology(id, input.parent_thread_id, input.session_id, input.agent_type)
         if (!payload.topology.parent_instance_id) payload.blind_spots.push('subagent_topology')

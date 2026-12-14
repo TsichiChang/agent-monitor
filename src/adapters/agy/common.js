@@ -1,14 +1,14 @@
-export function hasText(value) {
-  return typeof value === 'string' && value.trim() !== ''
-}
+import { pickText, prefixed, text } from '../text.js'
+
+export { pickText, text }
 
 export function instanceId(id) {
-  if (hasText(id) && Buffer.byteLength(id) <= 252) return 'agy:' + id
+  return prefixed('agy:', id)
 }
 
 // Classify confirmed failures locally. Error text can contain command output.
 export function errorKind(message) {
-  if (!hasText(message)) return 'unknown'
+  if (!text(message)) return 'unknown'
   if (/quota.{0,40}(exhausted|exceeded|depleted)|(?:exhausted|exceeded|out of).{0,40}quota/i.test(message)) {
     return 'quota_exhausted'
   }

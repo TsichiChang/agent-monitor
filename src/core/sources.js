@@ -1,39 +1,63 @@
-const authority = { daemon: 3, extension: 3, acp: 3, hook: 2, file_watcher: 1, poller: 1 }
-const phases = {
-  'state.snapshot': 0, 'instance.started': 1, 'turn.started': 2,
+const MAX_DEDUP_EVENTS = 10_000
+const TIE_BREAK_WINDOW_MS = 50
+
+const SOURCE_AUTHORITY = {
+  daemon: 3,
+  extension: 3,
+  acp: 3,
+  hook: 2,
+  file_watcher: 1,
+  poller: 1,
+}
+
+const EVENT_PHASES = {
+  'state.snapshot': 0,
+  'instance.started': 1,
+  'turn.started': 2,
   // Activity, retries, compaction and non-human waits share phase 3.
-  'hitl.requested': 4, 'hitl.resolved': 4,
-  'turn.ended': 5, 'turn.interrupted': 5, 'idle.entered': 5,
-  'instance.ended': 6, 'error.occurred': 6,
+  'hitl.requested': 4,
+  'hitl.resolved': 4,
+  'turn.ended': 5,
+  'turn.interrupted': 5,
+  'idle.entered': 5,
+  'instance.ended': 6,
+  'error.occurred': 6,
 }
 
 // Within 50 ms, source authority breaks ties before the phase of a turn.
-function followsOtherSource(last, next, restoring) {
-  const delta = next.time - last.time
-  if (delta < -50) return false
-  if (delta > 50) return true
-  if (next.tier !== last.tier) return next.tier > last.tier
-  if (restoring) return true
-  if (next.turn && last.turn && next.turn !== last.turn) return delta >= 0
-  return next.phase >= last.phase
+function takesPrecedenceOver(previous, next, isRestoringFromStale) {
+  const deltaMs = next.time - previous.time
+  if (deltaMs < -TIE_BREAK_WINDOW_MS) return false
+  if (deltaMs > TIE_BREAK_WINDOW_MS) return true
+  if (next.tier !== previous.tier) return next.tier > previous.tier
+  if (isRestoringFromStale) return true
+  if (next.turn && previous.turn && next.turn !== previous.turn) return deltaMs >= 0
+  return next.phase >= previous.phase
 }
 
 export function inOrder(node, frame, { stream, replay }) {
   const { adapter_id, type, seq, source_kind, occurred_at, payload } = frame
   const next = {
-    adapter_id, stream, time: Date.parse(occurred_at),
-    tier: authority[source_kind], phase: phases[type] ?? 3, turn: payload.turn_id,
+    adapter_id,
+    stream,
+    time: Date.parse(occurred_at),
+    tier: SOURCE_AUTHORITY[source_kind],
+    phase: EVENT_PHASES[type] ?? 3,
+    turn: payload.turn_id,
   }
-  const last = node.order
-  if (last) {
-    const sameStream = last.adapter_id === adapter_id && last.stream === stream
-    const restoring = type === 'state.snapshot' && node.view.primary_state === 'stale'
+
+  const previous = node.order
+  if (previous) {
+    const isSameStream = previous.adapter_id === adapter_id && previous.stream === stream
+    const isRestoringFromStale = type === 'state.snapshot' && node.view.primary_state === 'stale'
+
     // A sequence orders live events. Replayed snapshots retain their native time.
-    if ((replay || restoring) && next.time < last.time) return false
-    if (sameStream && next.time < last.time && (type === 'state.snapshot' || !seq)) return false
-    if (!sameStream && !followsOtherSource(last, next, restoring)) return false
-    next.time = Math.max(last.time, next.time)
+    if ((replay || isRestoringFromStale) && next.time < previous.time) return false
+    if (isSameStream && next.time < previous.time && (type === 'state.snapshot' || !seq)) return false
+    if (!isSameStream && !takesPrecedenceOver(previous, next, isRestoringFromStale)) return false
+    next.time = Math.max(previous.time, next.time)
   }
+
   node.order = next
   return true
 }
@@ -50,37 +74,50 @@ export class Sources {
     this.#leaseMs = leaseMs
   }
 
-  receive(frame, id, now) {
+  receive(frame, connectionId, now) {
     const { adapter_id, event_id, seq, type, payload } = frame
+
     let adapter = this.#adapters.get(adapter_id)
     if (!adapter) {
       adapter = { events: new Set(), seq: 0 }
       this.#adapters.set(adapter_id, adapter)
     }
+
     if (adapter.events.has(event_id)) return
     adapter.events.add(event_id)
-    if (adapter.events.size > 10_000) adapter.events.delete(adapter.events.values().next().value)
+    if (adapter.events.size > MAX_DEDUP_EVENTS) {
+      adapter.events.delete(adapter.events.values().next().value)
+    }
 
-    let connection = this.#connections.get(id)
+    let connection = this.#connections.get(connectionId)
     if (connection?.adapter_id !== adapter_id) connection = undefined
+
     if (type === 'adapter.hello') {
       if (adapter.epoch !== payload.adapter_epoch) {
         adapter.epoch = payload.adapter_epoch
         adapter.seq = 0
       }
-      connection = { adapter_id, epoch: adapter.epoch, defaults: [...(payload.default_blind_spots ?? [])] }
+      connection = {
+        adapter_id,
+        epoch: adapter.epoch,
+        defaults: [...(payload.default_blind_spots ?? [])],
+      }
     }
+
     if (connection && adapter.epoch !== connection.epoch) return
     if (seq !== undefined) {
       if (seq <= adapter.seq) return
       adapter.seq = seq
     }
-    if (type === 'adapter.hello') this.#connections.set(id, connection)
+
+    // Commit the connection only after epoch and sequence checks accept the handshake.
+    if (type === 'adapter.hello') this.#connections.set(connectionId, connection)
     if (connection) connection.expires = now + this.#leaseMs
-    const batch = this.#batches.get(id)
+
+    const batch = this.#batches.get(connectionId)
     const replay = type === 'state.snapshot' && (payload.sync_id || batch?.adapter_id === adapter_id)
     // A persistent stream spans reconnects. A Hook's ordered batch ends with its socket.
-    return { connection, batch, replay, stream: connection?.epoch ?? id }
+    return { connection, batch, replay, stream: connection?.epoch ?? connectionId }
   }
 
   observe(node, { adapter_id, payload }, { connection, batch, replay }, accepted) {
@@ -89,38 +126,47 @@ export class Sources {
       node.sources.set(adapter_id, connection)
       node.graceUntil = undefined
     }
+
     if (accepted && !replay) {
-      for (const open of this.#batches.values()) open.candidates.delete(node)
+      for (const openBatch of this.#batches.values()) openBatch.candidates.delete(node)
     }
-    if (replay && batch?.adapter_id === adapter_id && (!payload.sync_id || payload.sync_id === batch.sync_id)) {
+
+    const belongsToBatch = replay &&
+      batch?.adapter_id === adapter_id &&
+      (!payload.sync_id || payload.sync_id === batch.sync_id)
+    if (belongsToBatch) {
       batch.candidates.delete(node)
       batch.snapshots.push(node)
     }
   }
 
-  begin({ adapter_id, payload }, id) {
+  beginSync({ adapter_id, payload }, connectionId) {
     // Capture membership at receipt. Live arrivals during a scan are never missing.
     const candidates = new Set()
     for (const node of this.#instances.values()) {
       if (node.sources.has(adapter_id)) candidates.add(node)
     }
-    this.#batches.set(id, { ...payload, adapter_id, candidates, snapshots: [] })
+    this.#batches.set(connectionId, { ...payload, adapter_id, candidates, snapshots: [] })
   }
 
-  end({ adapter_id, payload }, id) {
-    const batch = this.#batches.get(id)
+  endSync({ adapter_id, payload }, connectionId) {
+    const batch = this.#batches.get(connectionId)
     if (!batch || batch.adapter_id !== adapter_id || batch.sync_id !== payload.sync_id) return
-    this.#batches.delete(id)
-    const complete = batch.scope === 'full' && payload.scope === 'full' && batch.reason === payload.reason &&
+    this.#batches.delete(connectionId)
+
+    const isCompleteFullSync = batch.scope === 'full' &&
+      payload.scope === 'full' &&
+      batch.reason === payload.reason &&
       (payload.snapshot_count === undefined || batch.snapshots.length === payload.snapshot_count)
-    return { snapshots: batch.snapshots, missing: complete ? batch.candidates : [] }
+    return { snapshots: batch.snapshots, missing: isCompleteFullSync ? batch.candidates : [] }
   }
 
-  *disconnect(id) {
-    this.#batches.delete(id)
-    const connection = this.#connections.get(id)
+  *disconnect(connectionId) {
+    this.#batches.delete(connectionId)
+    const connection = this.#connections.get(connectionId)
     if (!connection) return
-    this.#connections.delete(id)
+    this.#connections.delete(connectionId)
+
     for (const node of this.#instances.values()) {
       if (node.sources.get(connection.adapter_id) !== connection) continue
       // Preserve the Adapter binding for full reconciliation after reconnect.

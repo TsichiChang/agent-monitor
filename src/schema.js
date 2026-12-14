@@ -2,6 +2,8 @@ import validators from './validators.cjs'
 
 export const { validFrame, validReadModel, catalog } = validators
 
+const validReasons = new Set(catalog.reasons)
+
 function pick(input, keys) {
   const out = {}
   for (const key of keys) {
@@ -38,7 +40,7 @@ export function readFrame(input) {
   const error = frameError(input)
   if (error) return { error }
   const frame = project(input)
-  if (frame.type === 'state.snapshot' && !catalog.reasons.includes(frame.payload.reason)) {
+  if (frame.type === 'state.snapshot' && !validReasons.has(frame.payload.reason)) {
     frame.payload.reason = 'unknown'
   }
   return { frame }

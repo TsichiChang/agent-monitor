@@ -6,14 +6,14 @@ export { createPiObserver }
 
 // turn_end and agent_before_settle build editable boundary contexts in pi.
 // Observe the finalized messages and tools without activating those hooks.
-const events = [
+const EVENTS = new Set([
   'session_start', 'session_shutdown', 'session_info_changed', 'model_select',
   'agent_start', 'agent_end', 'agent_settled', 'turn_start',
   'message_start', 'message_update', 'message_end',
   'tool_execution_start', 'tool_execution_update', 'tool_execution_end',
   'session_before_compact', 'session_compact', 'session_compact_failed',
   'ui_prompt_start', 'ui_prompt_end',
-]
+])
 
 // pi reloads modules without a cache. Its SessionManager survives /reload.
 const handoff = Symbol.for('agent-monitor.pi.reload')
@@ -22,7 +22,7 @@ const sessions = Symbol.for('agent-monitor.pi.sessions')
 // Hosts with a session subscription can supply evidence unavailable to the
 // extension. Native extension events already have a single owner.
 export function observePiSession(sessionId, event) {
-  if (!event || events.includes(event.type) || event.type === 'process_shared') return
+  if (!event || EVENTS.has(event.type) || event.type === 'process_shared') return
   return globalThis[sessions]?.get(sessionId)?.(event)
 }
 
@@ -35,7 +35,7 @@ export default function piExtension(pi) {
   let sessionId
 
   // Other sessions need an update only when the process switches between one and two sessions.
-  function notifySingleSession(shared) {
+  function updateSoleSessionSharing(shared) {
     if (active.size !== 1) return
     const [notify] = active.values()
     notify({ type: 'process_shared', shared })
@@ -64,7 +64,7 @@ export default function piExtension(pi) {
     })
     if (!includeSnapshot) connection.send(opening)
     includeSnapshot = true
-    notifySingleSession(true)
+    updateSoleSessionSharing(true)
     active.set(sessionId, handle)
   }
 
@@ -74,7 +74,7 @@ export default function piExtension(pi) {
     }
     if (active.get(sessionId) === handle) {
       active.delete(sessionId)
-      notifySingleSession(false)
+      updateSoleSessionSharing(false)
     }
     return connection?.close()
   }
@@ -99,5 +99,5 @@ export default function piExtension(pi) {
     if (shutdown) return stop()
   }
 
-  const subscriptions = events.map(type => pi.on(type, handle))
+  const subscriptions = [...EVENTS].map(type => pi.on(type, handle))
 }

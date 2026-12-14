@@ -29,12 +29,15 @@ export async function serve() {
     publish()
   }, 100)
 
+  let closing
   function stop() {
+    if (closing) return closing
     clearInterval(timer)
-    return endpoint.close()
+    closing = endpoint.close()
+    return closing
   }
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
-  process.stdout.on('error', stop)
+  process.stdout.once('error', stop)
   publish()
 }

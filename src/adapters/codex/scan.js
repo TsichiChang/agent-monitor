@@ -8,9 +8,11 @@ import { openReadOnlyDatabase } from '../database.js'
 import { profileDirectory } from '../profile.js'
 import { instance, internal, threadDetails, timestamp, turnState } from './common.js'
 
+const runCommand = promisify(execFile)
+
 // Use Python's fcntl binding to inspect all writers with read-only kernel queries.
 // On Darwin F_GETLK also reports flock(2) conflicts, with pid -1. Linux separates the two.
-const lockProbe = `
+const LOCK_PROBE_SCRIPT = `
 import fcntl, json, os, struct, sys
 owners = {}
 if sys.platform == 'linux':
@@ -42,18 +44,20 @@ for file in os.scandir(sys.argv[1]):
 print(json.dumps(active))
 `
 
-async function activeWriters(home) {
-  const locks = join(home, 'thread-writer-locks')
+async function listActiveWriters(home) {
+  const locksDir = join(home, 'thread-writer-locks')
   try {
-    const { stdout } = await promisify(execFile)('python3', ['-I', '-S', '-c', lockProbe, locks], { timeout: 5000 })
+    const { stdout } = await runCommand('python3', ['-I', '-S', '-c', LOCK_PROBE_SCRIPT, locksDir], {
+      timeout: 5000,
+    })
     return new Map(JSON.parse(stdout))
   } catch (error) {
     if (error.code === 'ENOENT') throw new Error('Codex scan requires python3 on PATH')
-    throw new Error('Cannot read Codex writer locks in ' + locks)
+    throw new Error(`Cannot read Codex writer locks in ${locksDir}`)
   }
 }
 
-function parseRecord(raw) {
+function parseJsonRecord(raw) {
   try {
     return JSON.parse(raw)
   } catch {
@@ -62,16 +66,17 @@ function parseRecord(raw) {
   }
 }
 
-function latestTurnQuery(history) {
-  const projected = history.prepare(`
+function prepareLatestTurnQuery(historyDb) {
+  const hasProjectionTable = historyDb.prepare(`
     SELECT 1 FROM sqlite_schema WHERE type='table' AND name='thread_history_projection_state'
   `).get()
+
   // Read the projected turn and cursor together so a writer cannot advance one between queries.
-  return history.prepare(`
+  return historyDb.prepare(`
     SELECT turn_id, status, error_json, started_at, completed_at
-      ${projected ? ', next_rollout_byte_offset AS cursor' : ''}
+      ${hasProjectionTable ? ', next_rollout_byte_offset AS cursor' : ''}
     FROM thread_turns
-      ${projected ? 'LEFT JOIN thread_history_projection_state USING (thread_id)' : ''}
+      ${hasProjectionTable ? 'LEFT JOIN thread_history_projection_state USING (thread_id)' : ''}
     WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1
   `)
 }
@@ -79,12 +84,14 @@ function latestTurnQuery(history) {
 function applyRolloutLine(turn, threadId, line) {
   if (!line.trimEnd().endsWith('}')) throw new Error('Incomplete Codex Rollout')
   if (!line.includes('"session_meta"') && !line.includes('"event_msg"')) return turn
-  const { type, timestamp: at, payload } = parseRecord(line)
+
+  const { type, timestamp: at, payload } = parseJsonRecord(line)
   if (type === 'session_meta') {
     if (payload?.id !== threadId) throw new Error('Mismatched Codex Rollout')
     return turn ?? { status: 'initialized', at }
   }
   if (type !== 'event_msg') return turn
+
   const event = payload?.type
   if (event === 'task_started' || event === 'turn_started') {
     return { status: 'inProgress', turn_id: payload.turn_id, at, started_at: payload.started_at }
@@ -94,8 +101,11 @@ function applyRolloutLine(turn, threadId, line) {
   }
   if (event === 'task_complete' || event === 'turn_complete') {
     return {
-      status: payload.error ? 'failed' : 'completed', at, error: payload.error,
-      started_at: payload.started_at, completed_at: payload.completed_at,
+      status: payload.error ? 'failed' : 'completed',
+      at,
+      error: payload.error,
+      started_at: payload.started_at,
+      completed_at: payload.completed_at,
     }
   }
   if (event === 'turn_aborted') {
@@ -104,19 +114,22 @@ function applyRolloutLine(turn, threadId, line) {
   return turn
 }
 
-async function latestTurn(row, query) {
-  let turn = row.history_mode !== 'legacy' ? query?.get(row.id) : undefined
-  if (turn?.error_json) turn.error = parseRecord(turn.error_json)
+async function readLatestTurn(row, latestTurnQuery) {
+  let turn = row.history_mode !== 'legacy' ? latestTurnQuery?.get(row.id) : undefined
+  if (turn?.error_json) turn.error = parseJsonRecord(turn.error_json)
   if (!row.rollout_path) return turn
   if (!row.rollout_path.endsWith('.jsonl')) throw new Error('Expected an active Codex Rollout')
+
   const file = await open(row.rollout_path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const stat = await file.stat()
     if (!stat.isFile()) throw new Error('Invalid Codex Rollout')
+
     const { size } = stat
-    const start = turn?.cursor > 0 && turn.cursor <= size ? turn.cursor : 0
-    if (start === size) return turn
-    for await (const line of file.readLines({ start, end: size - 1 })) {
+    const startOffset = turn?.cursor > 0 && turn.cursor <= size ? turn.cursor : 0
+    if (startOffset === size) return turn
+
+    for await (const line of file.readLines({ start: startOffset, end: size - 1 })) {
       turn = applyRolloutLine(turn, row.id, line)
     }
   } finally {
@@ -125,84 +138,99 @@ async function latestTurn(row, query) {
   return turn
 }
 
-function diskSnapshot(row, turn, pid, scannedAt, lifecycle = 'alive') {
+function buildDiskSnapshot(row, turn, pid, scannedAt, lifecycle = 'alive') {
   const state = turn?.status === 'initialized'
-    ? { primary_state: 'idle', reason: 'initialized' } : turnState(turn)
+    ? { primary_state: 'idle', reason: 'initialized' }
+    : turnState(turn)
   if (!state) throw new Error('Missing Codex turn history')
   if (turn.interrupted) state.reason = 'user_interrupted'
-  const process = fingerprint(pid, true)
+
+  const processInfo = fingerprint(pid, true)
   const details = threadDetails(row)
   const blind_spots = ['background_tasks']
-  if (details.topology?.participation && !details.topology.parent_instance_id) blind_spots.push('subagent_topology')
-  const working = state.primary_state === 'working'
-  if (working) blind_spots.push('approval_state', 'user_question', 'transient_retry')
-  if (!process && lifecycle === 'alive') blind_spots.push('process_liveness')
+  if (details.topology?.participation && !details.topology.parent_instance_id) {
+    blind_spots.push('subagent_topology')
+  }
+
+  const isWorking = state.primary_state === 'working'
+  if (isWorking) blind_spots.push('approval_state', 'user_question', 'transient_retry')
+  if (!processInfo && lifecycle === 'alive') blind_spots.push('process_liveness')
+
   return {
-    type: 'state.snapshot', instance_id: instance(row.id),
+    type: 'state.snapshot',
+    instance_id: instance(row.id),
     occurred_at: timestamp(turn.at ?? turn.completed_at ?? turn.started_at ?? row.updated_at) ?? scannedAt,
     payload: {
-      ...state, lifecycle, confidence: working ? 'inferred' : 'authoritative',
-      ...details, blind_spots, ...(process && { process })
-    }
+      ...state,
+      lifecycle,
+      confidence: isWorking ? 'inferred' : 'authoritative',
+      ...details,
+      blind_spots,
+      ...(processInfo && { process: processInfo }),
+    },
   }
 }
 
-function readThread(query, id) {
-  const row = query.get(id)
-  if (!row || !instance(id)) throw new Error('Unindexed Codex writer')
-  if (row.source?.startsWith('{')) row.source = parseRecord(row.source)
+function readThreadRow(threadQuery, threadId) {
+  const row = threadQuery.get(threadId)
+  if (!row || !instance(threadId)) throw new Error('Unindexed Codex writer')
+  if (row.source?.startsWith('{')) row.source = parseJsonRecord(row.source)
   return internal(row.source, row.threadSource) ? undefined : row
 }
 
-async function scanWriters(writers, state, history, scannedAt) {
-  const thread = state.prepare(`
+async function scanWriters(writers, stateDb, historyDb, scannedAt) {
+  const threadQuery = stateDb.prepare(`
     SELECT t.id, t.rollout_path, t.source, t.thread_source AS threadSource, t.cwd, t.model,
       t.cli_version AS cliVersion, t.updated_at, t.history_mode, e.parent_thread_id AS parentThreadId
     FROM threads t LEFT JOIN thread_spawn_edges e ON t.id = e.child_thread_id WHERE t.id = ?
   `)
-  const latest = history && latestTurnQuery(history)
-  const children = state.prepare(`
+  const closedChildrenQuery = stateDb.prepare(`
     SELECT child_thread_id FROM thread_spawn_edges JOIN threads ON child_thread_id = id
     WHERE parent_thread_id = ? AND status = 'closed' AND updated_at >= ?
   `)
-  const messages = []
-  for (const [id, pid] of writers) {
-    const row = readThread(thread, id)
+  const latestTurnQuery = historyDb && prepareLatestTurnQuery(historyDb)
+
+  const snapshots = []
+  for (const [threadId, pid] of writers) {
+    const row = readThreadRow(threadQuery, threadId)
     if (!row) continue
+
     let turn
     try {
-      turn = await latestTurn(row, latest)
-      messages.push(diskSnapshot(row, turn, pid, scannedAt))
+      turn = await readLatestTurn(row, latestTurnQuery)
+      snapshots.push(buildDiskSnapshot(row, turn, pid, scannedAt))
     } catch (error) {
-      error.unreadableTurn = instance(id)
+      error.unreadableTurn = instance(threadId)
       throw error
     }
-    // A closed edge contributes only errors still relevant to this turn.
-    if (!['inProgress', 'failed'].includes(turn.status) || !turn.started_at) continue
-    for (const { child_thread_id } of children.all(id, turn.started_at)) {
+
+    // A closed child contributes only errors that occurred during the parent's current turn.
+    if ((turn.status !== 'inProgress' && turn.status !== 'failed') || !turn.started_at) continue
+    for (const { child_thread_id } of closedChildrenQuery.all(threadId, turn.started_at)) {
       if (writers.has(child_thread_id)) continue
-      const child = readThread(thread, child_thread_id)
+      const child = readThreadRow(threadQuery, child_thread_id)
       if (!child) continue
-      const failed = latest?.get(child.id)
-      if (failed?.status !== 'failed' || !(failed.completed_at > turn.started_at)) continue
-      if (failed.error_json) failed.error = parseRecord(failed.error_json)
-      messages.push(diskSnapshot(child, failed, undefined, scannedAt, 'ended'))
+
+      const failedTurn = latestTurnQuery?.get(child.id)
+      if (failedTurn?.status !== 'failed' || !(failedTurn.completed_at > turn.started_at)) continue
+      if (failedTurn.error_json) failedTurn.error = parseJsonRecord(failedTurn.error_json)
+      snapshots.push(buildDiskSnapshot(child, failedTurn, undefined, scannedAt, 'ended'))
     }
   }
-  return messages
+  return snapshots
 }
 
 export async function scan({ home = profileDirectory('codex') } = {}) {
   const scannedAt = new Date().toISOString()
-  const writers = await activeWriters(home)
-  const state = openReadOnlyDatabase(join(home, 'state_5.sqlite'))
-  let history
+  const writers = await listActiveWriters(home)
+  const stateDb = openReadOnlyDatabase(join(home, 'state_5.sqlite'))
+  let historyDb
   try {
-    const path = join(home, 'thread_history_1.sqlite')
-    if (existsSync(path)) history = openReadOnlyDatabase(path)
-    return await scanWriters(writers, state, history, scannedAt)
+    const historyPath = join(home, 'thread_history_1.sqlite')
+    if (existsSync(historyPath)) historyDb = openReadOnlyDatabase(historyPath)
+    return await scanWriters(writers, stateDb, historyDb, scannedAt)
   } finally {
-    state.close()
-    history?.close()
+    stateDb.close()
+    historyDb?.close()
   }
 }

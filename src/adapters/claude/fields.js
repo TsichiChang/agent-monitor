@@ -1,6 +1,6 @@
-import { text } from '../text.js'
+import { pickText, prefixed, text } from '../text.js'
 
-export { text }
+export { pickText, prefixed, text }
 
 export function identifier(value, limit = 128) {
   return text(value, limit)
