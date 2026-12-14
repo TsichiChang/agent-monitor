@@ -107,11 +107,11 @@
 | `background_wait.ended` | `working (waiting_background)` | 若剩余计数 `> 0` 保持 `working (waiting_background)`；否则迁至 `working (running)` 或由紧随事件收束 | `alive` | 以载荷中的剩余列表覆盖（未给出则置空且计数归 `0`） |
 | `hitl.requested` | `working` / `idle` / `waiting_input` / `error (alive)` | `waiting_input (payload.kind)` | `alive` | 将阻塞项写入 `pending_blockers`（具名按 `blocker_id` 幂等覆盖，匿名写入单一匿名槽位） |
 | `hitl.resolved` | `waiting_input` | 若 `pending_blockers` 移出后仍非空，保持 `waiting_input`（`reason` 取剩余首项 `kind`）；若已清空，转 `working (running)` | `alive` | 指定 `blocker_id` 时仅移除对应项；`clear_all: true` 清空全部；省略 `blocker_id` 时移除匿名槽位（若无匿名槽位但有匹配 `kind` 则移除最早一项） |
-| `turn.ended` | `working` | 满足分类器触发条件 → `working (classifying)`；否则 → `finished (turn_completed)` | `alive` | 清空残留匿名阻塞与本轮 `pending_blockers`（**若仍有显式未解具名阻塞？回合已明确结束，清空本轮阻塞**）；同步更新 **Root Instance** 错误消化水位（最终落入 `finished (turn_completed)` 时） |
-| `turn.interrupted` | `working` / `waiting_input` / `error (alive)` | `idle (user_interrupted)` | `alive` | `turn_generation += 1`；清空 `pending_blockers`；同步更新 **Root Instance** 错误消化水位 |
+| `turn.ended` | `working` | 满足分类器触发条件 → `working (classifying)`；否则 → `finished (turn_completed)` | `alive` | 回合已明确结束，清空本轮 `pending_blockers`；满足分类器触发条件时 `turn_generation += 1`；最终落入 `finished (turn_completed)` 时同步更新 **Root Instance** 错误消化水位 |
+| `turn.interrupted` | `working` / `waiting_input` / `error (alive)` | `idle (user_interrupted)` | `alive` | 清空 `pending_blockers`；若正处于 `working (classifying)` 则 `turn_generation += 1`；同步更新 **Root Instance** 错误消化水位 |
 | `idle.entered` | `working` / `finished (turn_completed)` / `idle` | `idle (payload.reason)`（`waiting_subagent` 或 `waiting_peer`） | `alive` | 明确进入异步子代理等待或协作休眠；若当前为 `error (alive)` 则**不得**洗白，须保留 `error` |
-| `error.occurred` | 任意 | `error (payload.kind)` | `fatal == true` → `ended`；否则 `alive` | `turn_generation += 1`；清空 `pending_blockers`；记录 `error_code` / `error_message`；永远穿透 `working (waiting_background)` |
-| `instance.ended` | 任意 | `exited` → `finished (exited)`；`cancelled` → `finished (cancelled)`；`crashed` → `error (runtime_error)` | `ended` | `turn_generation += 1`；清空 `pending_blockers` 与 `background_tasks`；可原地收敛 `stale` 实例 |
+| `error.occurred` | 任意 | `error (payload.kind)` | `fatal == true` → `ended`；否则 `alive` | 清空 `pending_blockers`；若正处于 `working (classifying)` 则 `turn_generation += 1`；记录 `error_code` / `error_message`；永远穿透 `working (waiting_background)` |
+| `instance.ended` | 任意 | `exited` → `finished (exited)`；`cancelled` → `finished (cancelled)`；`crashed` → `error (runtime_error)` | `ended` | 清空 `pending_blockers` 与 `background_tasks`；若正处于 `working (classifying)` 则 `turn_generation += 1`；可原地收敛 `stale` 实例 |
 | `topology.linked` | 任意 | 不改变 `(primary_state, reason, lifecycle)` | 不变 | 按 `explicit > heuristic` 与无环校验更新拓扑边与 **Session** 归属（见文档 03） |
 
 #### `turn.activity` 在细分子态下的行为约定
@@ -140,6 +140,7 @@
    - 后续的 `hitl.resolved`、`turn.activity`、`turn.started` 或活跃 `state.snapshot` 可解除匿名槽位。
    - **Adapter 映射要求**：当原生阻塞事件缺少唯一标识（如 `claude` `PermissionRequest` 不带 `tool_use_id`）但并发工具易产生 `turn.activity` 时，对应 **Adapter** `SHOULD` 在映射层合成稳定伪 `blocker_id` 以获得具名阻塞保护。
 3. **`awaiting_reply` 的解除**：由 **Turn-End Classifier** 产生的 `waiting_input (awaiting_reply)` 不写入 `pending_blockers` 集合；收到新一轮 `turn.started`、`turn.activity`、`turn.interrupted`、`instance.ended` 或活跃快照时直接解除。
+4. **Hook 推断提问提示（按 `adapter_id` 独立撤回）**：当短命 Hook 来源发送省略 `pending_blockers` 且 `confidence == "inferred"` 的 `state.snapshot(waiting_input, reason: "user_question")` 时（用于并发交互式提问在缺失原生阻塞流时的轻量提示），**Monitor Core** 按 `adapter_id` 独立记录该推断提示；已确认的 `pending_blockers` 优先级始终高于推断提示。收到同一 `adapter_id` 的 `turn.activity` 仅撤回该来源的推断提示（若仍有其他来源的推断提示或已确认阻塞则继续保持 `waiting_input`）；进入新一轮 `turn.started`、收到显式携带 `pending_blockers` 的快照或离开 `waiting_input` 时清空全部推断提示。
 
 ---
 
@@ -162,7 +163,7 @@
         较高权威源可覆写并发窗口内较低权威源的状态；较低权威源不得回滚较高权威源。
      2. **语义阶段序（Phase Order，同权威层内）**：
         同一回合内并发到达时，较晚生命周期阶段胜出：
-        `instance.ended` / `error.occurred` > `turn.ended` / `turn.interrupted` > `hitl.requested` > `turn.activity` / `retry.*` / `compact.*` / `subagent_wait.*` / `background_wait.*` > `turn.started` > `instance.started` > `state.snapshot`。
+        `instance.ended` / `error.occurred` > `turn.ended` / `turn.interrupted` / `idle.entered` > `hitl.requested` / `hitl.resolved` > `turn.activity` / `retry.*` / `compact.*` / `subagent_wait.*` / `background_wait.*` > `turn.started` > `instance.started` > `state.snapshot`。
 
 ---
 
@@ -173,7 +174,7 @@
 1. **规则 1（防粗快照 `idle` 回冲本轮完成态/追问态）**：
    当实例当前处于 `finished (turn_completed)` 或 `waiting_input (awaiting_reply)`（且 `lifecycle == "alive"`）时，来自粗粒度快照源（如 `file_watcher` / `poller` / `hook` 状态栏）的 `state.snapshot(primary_state: "idle")` `MUST NOT` 将其回冲为 `idle`（除非快照来自高权威源且明确指示了新的用户中断 `reason: "user_interrupted"`、等待异步子代理 `waiting_subagent` 或协作休眠 `waiting_peer`）。
 2. **规则 2（防静止快照洗白活跃 `error`）**：
-   当实例当前处于 `error` 且 `lifecycle == "alive"` 时，**任何来源**的 `state.snapshot(primary_state: "idle")` `MUST NOT` 将其覆盖回 `idle`（典型场景：`agy` Swarm 成员配额耗尽后状态表仍报 `waiting`）。离开 `error (alive)` `MUST` 凭真实推进信号（`turn.started`、`turn.activity`、`hitl.requested`、`state.snapshot(working | waiting_input)`）或显式中断/退出（`turn.interrupted`、`instance.ended`）。
+   当实例当前处于 `error` 且 `lifecycle == "alive"` 时，**任何来源**的活体 `state.snapshot(primary_state: "idle" | "finished", lifecycle: "alive")` `MUST NOT` 将其覆盖回 `idle` 或 `finished`（典型场景：`agy` Swarm 成员配额耗尽后状态表仍报 `waiting`）。离开 `error (alive)` `MUST` 凭真实推进信号（`turn.started`、`turn.activity`、`hitl.requested`、`state.snapshot(working | waiting_input)`）或显式中断/退出（`turn.interrupted`、`instance.ended`）。
 3. **规则 3（同主态不降级精细 `State Reason`）**：
    当快照与当前状态具有相同的 `primary_state`（且同为 `alive`），若实例已持有非 `"unknown"` 的明确 `reason`（如 `working (retrying)`、`waiting_input (permission_approval)`），而快照省略 `reason` 或仅提供 `"unknown"`，**Monitor Core** `MUST` 保留原有精细 `reason`，不得降级为 `"unknown"`。
 4. **规则 4（已终止态防残留文件 `idle` 快照诈尸）**：

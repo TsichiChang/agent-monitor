@@ -35,7 +35,7 @@
 
 - **Monitor Core** 启动绑定 **Ingest Endpoint** 前，`MUST` 通过同目录排他锁文件（如 `ingest.lock` 配合 `flock(LOCK_EX | LOCK_NB)`）或非阻塞 `connect()` 探测现有 `ingest.sock`：
   - 若已有存活 **Monitor Core** 持有锁或接受连接：新实例 `MUST` 快速失败退出并打印清晰错误，`MUST NOT` 静默 `unlink` 抢占现有端点。
-  - 仅当确认为上次异常崩溃遗留的死 socket（锁未持有且非阻塞 `connect()` 返回 `ECONNREFUSED`）时，允许 `unlink()` 后重新 `bind()` 与 `listen()`。
+  - 仅当确认为上次异常崩溃遗留的死 socket（锁未持有或非阻塞 `connect()` 返回 `ECONNREFUSED`，并核对目标仍为同一 socket）时，允许 `unlink()` 后重新 `bind()` 与 `listen()`。
 - **Monitor Core** `MAY` 在同目录写入只读诊断文件 `runtime.json`（含 `pid`、`started_at`、`protocol_version`、`socket_path`），仅供 CLI 状态查询与排障使用，**Adapter** 热路径 `MUST NOT` 依赖它。
 
 ---

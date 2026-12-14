@@ -147,7 +147,7 @@ v1.0 正式取消早期草案中的 `instance.heartbeat`，以 `hitl.requested` 
    - 阻塞与后台任务：`pending_blockers[]`、`background_task_count`、`background_tasks[]`。
    - 观测完整度：`confidence`（`"authoritative" | "inferred"`）、`blind_spots[]`。
    - 拓扑与探活：`participation`（`"participant" | "auxiliary"`）、`parent_instance_id`（可 `null`）、`group_id`（可 `null`）、`member_name?`、`role?`、`forked_from?`、`parent_lost`（`boolean`）、`process`（可 `null`）。
-   - 展示元数据与诊断：`metadata`、`activity_summary?`、`error_code?`、`error_message?`、`diagnostics?`（含 `skipped_intermediate`、`high_water_occurred_at`、`active_sources[]`）。
+   - 展示元数据与诊断：`metadata`、`tool_name?`、`activity_summary?`、`error_code?`、`error_message?`、`diagnostics?`（含 `skipped_intermediate`、`high_water_occurred_at`、`active_sources[]`）。
 2. **`SessionAggregate`**（顶层 **Session** 规范聚合视图）：
    - 锚定信息：`session_id`、`harness`、`root_instance_id`（无主对等组为 `null`）、`group_id`（无组为 `null`）。
    - 聚合结果：`aggregated_state`（六态之一）、`root_state`（可 `null`）、`root_reason`（可 `null`）、`has_degraded_nodes`（`boolean`）、`counts_by_state`（六态计数对象）、`attention_instances`（需关注实例 ID 列表）。

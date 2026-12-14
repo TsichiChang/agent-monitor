@@ -1,6 +1,6 @@
 # 采用六态二层模型与同步完成度判定表达 Agent 运行状态
 
-为解决跨 `claude`、`codex`、`agy`、`pi` 四端可观测粒度不对称以及初始四态（`idle / working / wait input / finished`）无法区分失败、非托管失联和自然语言追问的问题，我们决定采用「6 个规范 **Primary State**（`idle` / `working` / `waiting_input` / `finished` / `error` / `stale`）+ 可选规范 **State Reason**」的二层状态模型，其中 `finished` 覆盖本轮工作完成与实例结束且允许重入 `working`，并允许通过可选的同步 **Turn-End Classifier**（目标实现选用 `jev` 模型）在回合收束时精确区分 `finished` 与 `waiting_input`。
+为解决跨 `claude`、`codex`、`agy`、`pi` 四端可观测粒度不对称以及初始四态（`idle / working / wait input / finished`）无法区分失败、非托管失联和自然语言追问的问题，我们决定采用「6 个规范 **Primary State**（`idle` / `working` / `waiting_input` / `finished` / `error` / `stale`）+ 可选规范 **State Reason**」的二层状态模型，其中 `finished` 覆盖本轮工作完成与实例结束且允许重入 `working`，并允许通过可选、模型无关的同步 **Turn-End Classifier** 在回合收束时精确区分 `finished` 与 `waiting_input`。
 
 ## Considered Options
 

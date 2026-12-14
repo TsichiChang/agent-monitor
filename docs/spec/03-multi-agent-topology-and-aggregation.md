@@ -74,8 +74,7 @@
 
 `SessionAggregate` `MUST` 同步产出以下摘要字段，且与消化规则保持严格一致：
 
-- `counts_by_state`：统计当前 **Session** 内所有成员（或参与聚合口径——注：规范约定统计 `instances[]` 中处于活跃或未消化状态的各主态计数，实现应对全部 `instances[]` 的当前 `primary_state` 按六态计数以便展示全貌，同时以 `attention_instances` 精确列出当前需关注节点）。
-  - **规范口径锁定**：`counts_by_state` 统计 `Session.instances` 中全部 `participation == "participant"`（含 `A_hitl`）当前处于各 `primary_state` 的数量；**已消化**的历史 `ended (error)` 节点与已终止 `finished (exited | cancelled)` 非 Root 节点 `MUST NOT` 列入 `attention_instances`，也 `MUST NOT` 触发 `has_degraded_nodes`。
+- `counts_by_state`：统计 `Session.instances` 中全部 `participation == "participant"`（含因 `waiting_input` 冒泡的 `A_hitl`）当前处于各 `primary_state` 的数量；**已消化**的历史 `ended (error)` 节点与已终止 `finished (exited | cancelled)` 非 Root 节点 `MUST NOT` 列入 `attention_instances`，也 `MUST NOT` 触发 `has_degraded_nodes`。
 - `attention_instances`：列出全部满足以下任一条件的 `instance_id`：
   1. `alive` 且处于 `waiting_input`（含冒泡的 **Auxiliary Instance**）；
   2. `alive` 且处于 `error` 或 `stale`；

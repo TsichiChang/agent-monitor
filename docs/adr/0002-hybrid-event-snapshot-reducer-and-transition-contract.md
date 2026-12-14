@@ -17,7 +17,7 @@
 - **宽容跃迁与可观测诊断**：缺失中间事件时 Reducer 直接确定性跃迁至目标态并记录 `skipped_intermediate` 诊断标记，保证永不卡死，同时保留规范主路径用于协议一致性测试与适配器盲区告警。
 - **高水位与快照协同纠偏（含原型推演与中途接入修正）**：通过 `event_id` 幂等去重、同源单调 `seq`（按 `adapter_epoch` 界定进程代际，见 [ADR-0006](./0006-mid-stream-attach-bootstrap-sync-and-cutover-contract.md)）与跨源 `occurred_at`（配 `50ms` 并发抖动容忍窗口及源权威优先级/阶段序裁决）防御乱序；**State Snapshot** 负责冷启动基线、从 `stale` 复活与跨主态纠偏，迟到的低权威/过期冷启动快照即使被拒绝改写状态仍可执行单调元数据与拓扑补齐，并严格遵守四条保护原则：
   1. 粗快照 `idle` 不回冲同回合已落定的 `finished (turn_completed)` 或 `waiting_input (awaiting_reply)`；
-  2. 任何来源的 `state.snapshot(idle)`（如 `agy` `swarm status` 对配额耗尽成员仍报 `waiting`）均不得将活跃 `error (alive)` 洗白回 `idle`，离开 `error (alive)` 必须凭真实推进（`turn.started` / `turn.activity` / `hitl.requested` / `state.snapshot(working|waiting_input)`）或显式中断/退出（`turn.interrupted` / `instance.ended`）；
+  2. 任何来源的活体 `state.snapshot(idle | finished)`（如 `agy` `swarm status` 对配额耗尽成员仍报 `waiting`）均不得将活跃 `error (alive)` 洗白回 `idle` 或 `finished`，离开 `error (alive)` 必须凭真实推进（`turn.started` / `turn.activity` / `hitl.requested` / `state.snapshot(working|waiting_input)`）或显式中断/退出（`turn.interrupted` / `instance.ended`）；
   3. 同 `Primary State` 下粗快照 `unknown` 不降级已有的精细 `State Reason`；
   4. 已终止态（`ended`）拒绝低权威（`file_watcher`/`poller`）残留磁盘文件的 `state.snapshot(idle)` 复活。
 - **显式存活边界（`alive` vs `ended`）**：仅存活态（含 `finished (turn_completed)` 与存活交互态 `error`）会因失联/超时/PID 消失衰减为 `stale`；已终止态（`finished (exited)`、`finished (cancelled)`、确凿崩溃退出的 `error`）不再衰减为 `stale` 且免疫残留文件 `idle` 快照，仅在显式新一轮、`--resume`、协作唤醒或高权威活跃信号到达时重返 `working`；进入 `stale` 的实例在收到有效新事件或活体快照时原地自愈复活。

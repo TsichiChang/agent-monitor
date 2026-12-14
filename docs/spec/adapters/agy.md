@@ -107,7 +107,7 @@ ACP 缺少子代理事件时，[镜像可以结合宿主的只读索引](../../u
 | 可见来源 | 状态与盲区 |
 | --- | --- |
 | 纯 Hook，含仅启用 Hook 的 App / IDE | 从下一条有效事件开始。在 `instance.started` 声明 `approval_state`、`user_question`、`subagent_topology` 等实际缺口。缺失回合边界时加 `turn_boundary`。 |
-| CLI 状态栏 | `working` / `tool_use` 映射 `working`，`idle` 走[粗快照保护](../01-state-model-and-reducer.md)，`initializing` 且确认新建时用 `idle (initialized)`。`reviewing` / `authenticating` 在确认需人处理时用 `waiting_input`，其余保留原状态。`error` 确认是当前实例失败时用 `error`。按需保留 `user_question`、`subagent_topology`、`turn_boundary`。 |
+| CLI 状态栏 | `working` / `tool_use` / `thinking` 映射 `working`，`idle` 走[粗快照保护](../01-state-model-and-reducer.md)，`initializing` 且确认新建时用 `idle (initialized)`。`reviewing` / `authenticating` 在确认需人处理时用 `waiting_input`，其余保留原状态。`error` 确认是当前实例失败时用 `error`。按需保留 `user_question`、`subagent_topology`、`turn_boundary`。 |
 | IDE / ACP 宿主协作 | 用当前回合、挂起请求和子会话校准。回放的历史消息只补快照。宿主缺审批、表单或子会话信息时，分别加 `approval_state`、`user_question`、`subagent_topology`。 |
 | 只有 WAL 和轨迹 | 已核实活体后，`CASCADE_RUN_STATUS_RUNNING` 暂记 `working`，`CASCADE_RUN_STATUS_IDLE` 结合后台标志与回合结果区分待命、完成或失败。进行中通常声明 `approval_state`、`user_question`、`transient_retry`，边界模糊时加 `turn_boundary`。 |
 | 其他来源缺口 | 缺少重试、后台任务或可靠探活信息时，分别加 `transient_retry`、`background_tasks`、`process_liveness`。 |

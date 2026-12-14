@@ -109,6 +109,7 @@
           ]
         },
         "metadata": { "$ref": "common.schema.json#/$defs/InstanceMetadata" },
+        "tool_name": { "type": "string", "minLength": 1, "maxLength": 128 },
         "activity_summary": { "$ref": "common.schema.json#/$defs/ShortText" },
         "error_code": { "type": "string", "minLength": 1, "maxLength": 128 },
         "error_message": { "$ref": "common.schema.json#/$defs/ShortText" },

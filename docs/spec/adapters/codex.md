@@ -16,7 +16,7 @@
 
 | 来源 | `adapter_id` | `source_kind` | 可用信息 |
 | --- | --- | --- | --- |
-| 已运行的共享 Daemon | `codex-daemon` | `daemon` | 通过 `$CODEX_HOME/app-server-control/app-server-control.sock` 上的 WebSocket 读取线程状态。按实际收到的请求、回合和工具事件补明细。 |
+| 宿主镜像或已运行的共享 Daemon | `codex-daemon` | `daemon` | 优先消费已有宿主转发的 `app-server` JSON-RPC 消息副本（含逐条请求、回合和工具事件）；仅在开放共享端点且不干扰审批时通过 `$CODEX_HOME/app-server-control/app-server-control.sock` 读取线程状态。 |
 | 受信任的命令 Hook | `codex-hook` | `hook` | 可覆盖启用 Hook 的 `--no-daemon`、本地 `exec` 和 Desktop。用 `async: true` 短连接转发，失败时静默退出，保留宿主的原有决定。 |
 | Rollout 增量监听 | `codex-rollout` | `file_watcher` | 用新增记录核对回合起止、中断和失败，历史记录仅用于快照。 |
 | SQLite 与写锁扫描 | `codex-scan` | `poller` | 只读核验当前写入者、直接父边和最近回合。 |
@@ -118,7 +118,7 @@
 
 `process` 填核实过的宿主 PID 和操作系统启动时间 `started_at`，共享 Daemon 与同进程多实例填 `shared: true`，只有独占进程才填 `false`。共享宿主存活仅证明宿主仍在运行。宿主确认死亡时，绑定的 `alive` 实例立即进入 `stale (process_lost)`。
 
-写锁释放时核对 Daemon 和其他活源。仅剩失联证据时，用 `state.snapshot` 上报 `stale (process_lost)`、`lifecycle: "alive"`，允许后续退出或崩溃证据修正。上游 Daemon 断开时先检查路径 B。Adapter 到 Monitor Core 的连接意外断开时按[探活与中途接入规范](../04-liveness-bootstrap-and-cutover.md)处理，默认重连宽限 5 秒。保活有效期间，即使长时间没有业务事件也保持原状态。
+写锁释放时核对 Daemon 和其他活源。仅剩失联证据时，可通过完整的全量 **Sync Batch** 缺失对账（从本批快照中省略已消失的写入者）或直接发 `state.snapshot` 收口为 `stale (process_lost)`、`lifecycle: "alive"`，允许后续退出或崩溃证据修正。上游 Daemon 断开时先检查路径 B。Adapter 到 Monitor Core 的连接意外断开时按[探活与中途接入规范](../04-liveness-bootstrap-and-cutover.md)处理，默认重连宽限 5 秒。保活有效期间，即使长时间没有业务事件也保持原状态。
 
 ## 开发时回放验证
 

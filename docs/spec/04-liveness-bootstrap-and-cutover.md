@@ -97,7 +97,7 @@
 冷启动扫描与实时 Hook / 事件流天然并发交错，**Monitor Core** 与 **Adapter** `MUST` 严格遵守以下四条 Cutover 规则：
 
 1. **规则 A（原生时间锚点）**：冷启动或轮询快照的 `occurred_at` `MUST` 取原生数据源记录的最后状态更新时间（如 `statusUpdatedAt`、最新 transcript/turn 时间戳）；仅当无法获取时取**本次扫描开始时刻**，`MUST NOT` 使用扫描结束或发送时刻。
-2. **规则 B（状态与元数据分离合并）**：若迟到的冷启动快照因 `occurred_at` 早于实例高水位、或源权威低于已到达实时事件而被拒绝改写 `primary_state` / `reason` / `lifecycle` / `pending_blockers`，**Monitor Core** `MUST` 仍从该快照中执行**单调元数据与拓扑补齐**——补填当前缺失（或置信度更低）的 `parent_instance_id`、`group_id`、`process`（**Process Fingerprint**）、`cwd`、`workspace_root`、`title`、`model`、`harness_version`。
+2. **规则 B（状态与元数据分离合并）**：若迟到的冷启动快照（`state.snapshot`）或迟到的启动事件（`instance.started`）因 `occurred_at` 早于实例高水位、或源权威低于已到达实时事件而被拒绝改写 `primary_state` / `reason` / `lifecycle` / `pending_blockers`，**Monitor Core** `MUST` 仍从中执行**单调元数据、拓扑与声明盲区补齐**——补填当前缺失（或置信度更低）的 `parent_instance_id`、`group_id`、`process`（**Process Fingerprint**）、`cwd`、`workspace_root`、`title`、`model`、`harness_version` 及启动声明的 `blind_spots`。
 3. **规则 C（`pending_blockers` 存在性区分）**：
    - 快照中**显式包含 `pending_blockers` 字段**（含空数组 `[]`）：表明该源具备阻塞可见性，执行全量替换；
    - 快照中**省略 `pending_blockers` 字段**：表明该源无法观测挂起阻塞，**Monitor Core** `MUST NOT` 清空已由高权威实时源建立的 `pending_blockers`。
