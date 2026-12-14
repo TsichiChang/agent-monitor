@@ -8,6 +8,7 @@ Hook 和快照必须对同一实例给出相同的 `instance_id`。以下拼接�
 
 - 固定 `harness: "claude"`。Hook 的 `session_id` 与 CLI 的 `sessionId` 取同一个完整值。主会话、后台会话和有独立会话的分屏队友用 `claude:<session_id>`。后台短 `id` 只供查询，等完整 ID 出现再建档。交互式 `/fork` 单独建会话。
 - 同进程子代理和队友用 `claude:<session_id>:<agent_id>`。已确认的父子关系填 `parent_instance_id`。可用 `PostToolUse(Agent)` 的 `tool_response.agentId` 关联调用方，或用子代理 `meta.json` 的 `toolUseId` 对应调用方的 `tool_use_id`。
+- 扫描嵌套子代理时，`parentAgentId` 须指向本轮已恢复的活跃父代理，`toolUseId` 须匹配该父代理启动后的 `Agent` 调用。各层实例共用根会话 ID，`parent_instance_id` 指向直接调用方。根日志的 `pendingBackgroundAgentCount` 只与活跃的直接子节点数核对。
 - Agent Teams 成员共享 `group_id`，建议使用 `claude:team:<lead_session_id>`，取队长的完整会话 ID。用 `teams/<team>/config.json` 核对成员关系。队长保持原会话，派生关系另凭创建证据填写。证据不足时省略关系，后续按[拓扑规则](../03-multi-agent-topology-and-aggregation.md)补齐。
 - `process` 使用 Claude 宿主 PID 和操作系统记录的进程启动时间 `started_at`。可用 `sessions/<pid>.json` 的 `procStart` 交叉核对。独立进程的主会话和分屏队友用 `shared: false`，同进程子代理和队友用 `shared: true`。宿主存活仅能为独占实例续租。缺少可靠指纹时省略 `process`。
 
@@ -22,7 +23,7 @@ Hook 和快照必须对同一实例给出相同的 `instance_id`。以下拼接�
 | `turn.started` | `UserPromptSubmit`、子代理开始执行或队友被唤醒。后台回调触发的执行也算新回合，保留原实例 ID。 |
 | `turn.activity` | 普通 `PreToolUse`、`PostToolUse`、可恢复的 `PostToolUseFailure` 等进展，可带 `tool_name`。 |
 | `turn.ended` | 正常 `Stop` 且本轮已收束。可从 `last_assistant_message` 提取 `last_assistant_excerpt`，由 Monitor Core 负责判定是否等待回复。 |
-| `turn.interrupted` | 主会话收到 [`Interrupt`](https://code.claude.com/docs/en/hooks#interrupt)（v2.1.335 起）且确认用户中断，如 `source=user, reason=stop, via=terminal`。只观察到 `busy → idle` 时按粗快照处理。 |
+| `turn.interrupted` | 主会话收到 [`Interrupt`](https://code.claude.com/docs/en/hooks#interrupt)（v2.1.335 起）且确认用户中断，如 `source=user, reason=stop`。终端 `via=terminal` 与 SDK `via=client` 都按本轮中断处理。只观察到 `busy → idle` 时按粗快照处理。 |
 | `hitl.requested` | 交互式 `PermissionRequest`、待批准的 `ExitPlanMode` 或确认的沙盒审批用 `kind: "permission_approval"`。`PreToolUse(AskUserQuestion)`、MCP `Elicitation` 需要人回答时用 `user_question`。明确的登录或信任提示用 `auth_or_trust`。 |
 | `hitl.resolved` | 从 `PostToolUse`、`PostToolUseFailure`、拒绝记录或 `ElicitationResult` 确认请求已处理，带回相同的 `blocker_id`。 |
 | `compact.started` | `PreCompact`。 |

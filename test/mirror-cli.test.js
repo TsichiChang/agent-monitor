@@ -13,7 +13,10 @@ const bin = fileURLToPath(new URL('../bin/agent-monitor.js', import.meta.url))
 async function mirror(t, ...hosts) {
   const dir = mkdtempSync('/tmp/monitor-hosts-')
   const path = dir + '/in.sock'
-  const env = { ...process.env, AGENT_MONITOR_SOCKET: path, AGENT_MONITOR_DISABLED: '0' }
+  const env = {
+    ...process.env, AGENT_MONITOR_SOCKET: path, AGENT_MONITOR_DISABLED: '0',
+    AGENT_MONITOR_AGY_DATA_DIR: dir,
+  }
   const streams = new Map()
   const errors = []
   const done = Promise.withResolvers()

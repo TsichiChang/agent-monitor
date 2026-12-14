@@ -134,7 +134,7 @@ export function hook(input) {
     case 'ElicitationResult':
       return elicitation(input, event)
     case 'Interrupt':
-      if (input.agent_id || input.source !== 'user' || input.via === 'client') return []
+      if (input.agent_id || input.source !== 'user') return []
       return ['stop', 'permission_denied', 'rewind'].includes(input.reason)
         ? [event('turn.interrupted')] : []
     case 'PreCompact':

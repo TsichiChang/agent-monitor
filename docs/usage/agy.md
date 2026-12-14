@@ -52,6 +52,19 @@
 - [权限选择](https://agentclientprotocol.com/protocol/v1/tool-calls)按请求选项配对。[URL 表单](https://agentclientprotocol.com/protocol/v1/elicitation)接受后继续等待同一 `elicitationId` 的完成通知。双向请求共用同类型同值 ID 且错误响应缺少方向时，观察端跳过这条歧义响应。
 - [子会话](https://agentclientprotocol.com/protocol/v1/subagents)沿用自己的 ID，`subagent_update` 的外层会话提供直接父边。`session/load` 期间忽略历史进度，保留实时请求。子会话状态变为 `unknown` 且没有待处理请求时，镜像重新核对当前覆盖范围。Monitor Core 结合其他来源判断是否失联。直接使用观察器时，传入 `onCoverageLost: () => connection.sync()`，并让连接的 `snapshots` 回调读取观察器缓存。问答、工具正文、授权链接和用量留在原通道。
 
+### 追踪独立 ACP 目录里的子代理
+
+agy 1.5.25 可能只报告 `invoke_subagent` 工具调用。工具返回后子代理可以继续运行。`mirror agy` 默认从 `~/.gemini/antigravity-cli` 只读核对父子关系。若宿主用 `agy acp --gemini-dir /path/to/gemini --app-data-dir antigravity-acp` 启动，给镜像指定同一份 `conversation_summaries.db` 所在的目录。
+
+```sh
+AGENT_MONITOR_AGY_DATA_DIR=/path/to/gemini/antigravity-acp \
+  node bin/agent-monitor.js mirror agy
+```
+
+从 `session/prompt` 开始转发。镜像记录已有后代，每秒核对新增或发生变化的子会话。父回合结束后，仍在运行的子代理会继续接受核对。原生 `subagent_update` 状态和挂起的人工请求优先。重启 `serve` 时保持镜像进程运行，即可恢复已观测的父子关系。
+
+直接集成时，向 `createAcpObserver` 传入 [`childIndex: createChildIndex(dataDir)`](../../src/adapters/agy/scan.js)，定期转发 `observer.refresh()` 返回的消息。使用局部 ID 的 `scope` 模式仅采用 ACP 事件。目录不可读或镜像错过回合起点时，子代理可见性取决于原生事件。
+
 实测 agy 1.5.25 在一次 HTTP 400 后，Hook 的 `Stop` 报告了错误，ACP 的 `session/prompt` 返回了 `end_turn`。需要区分这类失败时，优先用 Hook 报告回合结果。
 
 ## 扫描已打开的会话

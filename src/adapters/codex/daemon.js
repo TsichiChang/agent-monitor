@@ -189,8 +189,9 @@ export function createDaemonObserver({ complete = true, onCoverageLost } = {}) {
     for (const child of receivers) {
       const instance_id = instance(child)
       if (tool === 'spawnAgent') {
-        const link = { parent_instance_id: parent, link_confidence: 'explicit' }
         const target = cached(child)
+        if (target.details.topology?.parent_instance_id) continue
+        const link = { parent_instance_id: parent, link_confidence: 'explicit' }
         target.details.topology = { ...target.details.topology, ...link }
         threads.set(child, target)
         messages.push({ type: 'topology.linked', instance_id, payload: link })
@@ -215,8 +216,9 @@ export function createDaemonObserver({ complete = true, onCoverageLost } = {}) {
       entry.state = { primary_state: 'working', reason: started ? 'compacting' : 'running' }
       return emit(entry, started ? 'compact.started' : 'compact.ended', {})
     }
+    const isChild = id => instance(id) && id !== entry.id && !ignored.has(id)
     const receivers = collab && Array.isArray(item.receiverThreadIds)
-      ? item.receiverThreadIds.filter(child => instance(child) && child !== entry.id && !ignored.has(child)) : []
+      ? item.receiverThreadIds.filter(isChild) : []
     if (collab && item.tool === 'wait') {
       entry.state = { primary_state: 'working', reason: started ? 'waiting_subagent' : 'running' }
       const payload = receivers.length ? { child_instance_ids: receivers.map(instance) } : {}
@@ -230,6 +232,10 @@ export function createDaemonObserver({ complete = true, onCoverageLost } = {}) {
     }
     const messages = emit(entry, 'turn.activity', payload)
     if (retrying) messages.unshift({ type: 'retry.ended', instance_id, payload: {} })
+    // V2 emits both item phases for a single successful spawn. The kind identifies it.
+    if (item.type === 'subAgentActivity' && item.kind === 'started' && isChild(item.agentThreadId)) {
+      messages.push(...updateChildren(instance_id, 'spawnAgent', [item.agentThreadId]))
+    }
     if (collab && !started && item.status === 'completed') {
       messages.push(...updateChildren(instance_id, item.tool, receivers))
     }

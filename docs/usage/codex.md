@@ -27,6 +27,8 @@
 
 ## 只读接收已有客户端的 app-server 消息
 
+镜像从成功的 `spawnAgent` 或新版 `subAgentActivity(kind=started)` 直接关联父子线程。即使主回合已经结束，子线程的待审批请求仍会让整个会话显示 `waiting_input`。开启 `multi_agent_v2` 时，宿主应一并转发 `item/started` 和 `item/completed`，同一次派生只关联一次。
+
 将宿主已有的双向 JSON-RPC 流复制到 `node bin/agent-monitor.js mirror codex` 的标准输入，每行一个原始对象。每个进程对应一次 app-server 启动。保留数字和字符串请求 ID 的原始类型。原客户端负责订阅、查询和响应，只转发确实交给人处理的审批请求。下面是可直接回放的例子。
 
 ```sh

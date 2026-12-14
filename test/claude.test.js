@@ -96,8 +96,21 @@ test('Only an explicit main-session user interrupt ends the turn as interrupted'
   }
   for (const fields of [
     { source: 'system' }, { source: 'session' }, { reason: 'other' },
-    { via: 'client' }, { agent_id: 'sub1' },
+    { via: 'client', source: 'system' }, { agent_id: 'sub1' },
   ]) assert.deepEqual(observe('Interrupt', { ...interrupt, ...fields }), [])
+})
+
+test('A Claude client stop interrupts work and clears a pending approval without a scan', () => {
+  const start = observe('UserPromptSubmit', { prompt_id: 'p1' })
+  const approval = observe('PermissionRequest', { tool_name: 'Bash', tool_use_id: 't1' })
+  const interrupt = observe('Interrupt', { source: 'user', reason: 'stop', via: 'client', prompt_id: 'p1' })
+  for (const pending of [[], approval]) {
+    const events = [...start, ...pending, ...interrupt]
+    const [group] = sessions(events)
+    assert.equal(group.aggregated_state, 'idle')
+    assert.equal(group.root_reason, 'user_interrupted')
+    assert.deepEqual(group.instances[0].pending_blockers, [])
+  }
 })
 
 test('StopFailure reports the exhausted API request while keeping the session alive', () => {
@@ -559,6 +572,48 @@ test('Mid-turn attach recovers a running child only from the current Agent call 
   records.at(-1).pendingBackgroundAgentCount = 0
   save()
   assert.deepEqual((await scan({ ...options, fingerprint })).map(m => m.instance_id), [main])
+})
+
+test('A mid-turn scan follows a live nested Agent call to its direct parent', async t => {
+  const options = fixture(t, [{
+    sessionId: session, kind: 'interactive', status: 'busy', pid: 77, cwd: '/work',
+  }])
+  const project = join(options.configDir, 'projects', '-work')
+  const folder = join(project, session, 'subagents')
+  mkdirSync(folder, { recursive: true })
+  function transcript(file, records) {
+    writeFileSync(file, records.map((record, i) => JSON.stringify({
+      sessionId: session, timestamp: '2026-02-03T00:00:0' + i + '.000Z', ...record,
+    })).join('\n'))
+  }
+  const call = id => ({ type: 'tool_use', name: 'Agent', id })
+  transcript(join(project, session + '.jsonl'), [
+    { type: 'user', turnOrigin: 'human' },
+    { type: 'assistant', message: { content: [call('spawn-branch')] } },
+    { type: 'system', subtype: 'turn_duration', pendingBackgroundAgentCount: 1 },
+  ])
+  transcript(join(folder, 'agent-branch.jsonl'), [
+    { type: 'assistant', agentId: 'branch', message: { content: [call('old-call')] } },
+    { type: 'user', agentId: 'branch' },
+    { type: 'assistant', agentId: 'branch', message: { content: [call('spawn-leaf')] } },
+  ])
+  for (const [id, parentAgentId, toolUseId] of [
+    ['branch', undefined, 'spawn-branch'],
+    ['leaf', 'branch', 'spawn-leaf'],
+    ['orphan', 'unknown', 'spawn-leaf'],
+    ['stale', 'branch', 'old-call'],
+  ]) {
+    writeFileSync(join(folder, 'agent-' + id + '.meta.json'), JSON.stringify({ parentAgentId, toolUseId }))
+  }
+  const fingerprint = pid => ({ pid, started_at: '2026-02-03T00:00:00.000Z', shared: false })
+  const result = await scan({ ...options, fingerprint })
+  assert.equal(result.length, 3)
+  const [group] = sessions(result.map(m => frame(m, 'poller')))
+  assert.deepEqual(group.instances.map(i => [i.instance_id, i.parent_instance_id]), [
+    [main, null], [main + ':branch', main], [main + ':leaf', main + ':branch'],
+  ])
+  assert.equal(group.root_reason, 'waiting_subagent')
+  assert.equal(group.aggregated_state, 'working')
 })
 
 test('A verified failure from the current turn survives attach alongside the active root', async t => {

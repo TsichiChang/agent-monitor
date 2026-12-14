@@ -294,6 +294,50 @@ test('Retries end on same-turn progress, and terminal turn errors remain recover
   assert.equal(status('other', 'systemError')[0].payload.primary_state, 'error')
 })
 
+test('V2 spawn links the child once and keeps its pending approval attached after the parent finishes', () => {
+  const { rpc, status, snapshots } = mirror()
+  const item = { type: 'subAgentActivity', kind: 'started', agentThreadId: 'child', agentPath: '/root/probe' }
+  const params = { threadId: 'root', turnId: 't', item }
+  rpc('turn/started', { threadId: 'root', turn: { id: 't' } })
+  const start = rpc('item/started', params)
+  status('child', 'active')
+  const end = rpc('item/completed', params)
+  const links = [...start, ...end].filter(m => m.type === 'topology.linked')
+  assert.equal(links.length, 1)
+  assert.equal(links[0].instance_id, 'codex:child')
+  assert.deepEqual(links[0].payload, { parent_instance_id: 'codex:root', link_confidence: 'explicit' })
+
+  rpc('turn/completed', { threadId: 'root', turn: { id: 't', status: 'completed' } })
+  rpc('item/permissions/requestApproval', { threadId: 'child' }, 4)
+  const [root, child] = snapshots()
+  assert.equal(root.payload.primary_state, 'finished')
+  assert.equal(child.payload.primary_state, 'waiting_input')
+  assert.equal(child.payload.topology.parent_instance_id, 'codex:root')
+  assert.equal(child.payload.pending_blockers.length, 1)
+})
+
+test('V2 activity and legacy spawn share one link and leave the child lifecycle to its own thread', () => {
+  const { rpc, status, snapshots } = mirror()
+  status('child', 'active')
+  const item = { type: 'subAgentActivity', agentThreadId: 'child' }
+  const activity = (threadId, kind) => rpc('item/completed', { threadId, item: { ...item, kind } })
+  activity('peer', 'interacted')
+  assert.equal(snapshots()[0].payload.topology, undefined)
+  const events = [
+    ...activity('parent', 'started'),
+    ...rpc('item/completed', { threadId: 'parent', item: {
+      type: 'collabAgentToolCall', tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['child'],
+    } }),
+    ...activity('peer', 'interrupted'),
+    ...activity('parent', 'completed'),
+  ]
+  assert.equal(events.filter(m => m.type === 'topology.linked').length, 1)
+  const [child] = snapshots()
+  assert.equal(child.payload.topology.parent_instance_id, 'codex:parent')
+  assert.equal(child.payload.primary_state, 'working')
+  assert.equal(child.payload.lifecycle, 'alive')
+})
+
 test('Compaction and synchronous waits close, and only a successful spawn links the child', () => {
   const { rpc, snapshots, status } = mirror()
   status('child', 'active')

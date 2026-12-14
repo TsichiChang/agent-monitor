@@ -103,16 +103,23 @@ async function recentRecords(file, sessionId) {
 }
 
 function currentCalls(records, startedAt) {
-  const calls = new Map()
   const start = records.findLastIndex(r => r.type === 'user' && r.turnOrigin && !r.toolUseResult)
   const turn = timestamp(records[start]?.timestamp)
-  if (!turn || Date.parse(turn) < startedAt) return calls
-  for (const record of records.slice(start)) {
+  if (!turn || Date.parse(turn) < startedAt) return new Map()
+  return agentCalls(records.slice(start), turn)
+}
+
+function agentCalls(records, since, agentId) {
+  const calls = new Map()
+  for (const record of records) {
+    if (agentId && record.agentId !== agentId) continue
     if (!Array.isArray(record.message?.content)) continue
+    const at = timestamp(record.timestamp) ?? since
+    if (at < since) continue
     for (const block of record.message.content) {
       if (record.type === 'assistant' && block?.type === 'tool_use' &&
           block.name === 'Agent' && text(block.id)) {
-        calls.set(block.id, timestamp(record.timestamp) ?? turn)
+        calls.set(block.id, at)
       }
       if (block?.type === 'tool_result' && record.toolUseResult?.status === 'completed') {
         calls.delete(block.tool_use_id)
@@ -122,15 +129,22 @@ function currentCalls(records, startedAt) {
   return calls
 }
 
-async function childSnapshot(parent, sessionId, folder, file, calls) {
-  const id = /^agent-([\w-]+)\.meta\.json$/.exec(file)?.[1]
-  if (!id) return
-  const instance_id = parent.instance_id + ':' + id
-  if (Buffer.byteLength(instance_id) > 256) return
-  const meta = await optionalJson(join(folder, file))
-  const started = calls.get(meta?.toolUseId)
-  if (!started || internalAgent(meta.agentType)) return
+async function childrenByParent(folder, files) {
+  const children = []
+  for (const file of files) {
+    const id = /^agent-([\w-]+)\.meta\.json$/.exec(file)?.[1]
+    if (!id) continue
+    const meta = await optionalJson(join(folder, file))
+    if (!text(meta?.toolUseId) || internalAgent(meta.agentType)) continue
+    children.push({ id, meta })
+  }
+  return Map.groupBy(children, child => child.meta.parentAgentId ?? null)
+}
 
+async function childSnapshot(root, sessionId, folder, { id, meta }, started) {
+  const instance_id = root.instance_id + ':' + id
+  if (Buffer.byteLength(instance_id) > 256) return
+  const parent = meta.parentAgentId ? root.instance_id + ':' + meta.parentAgentId : root.instance_id
   let occurred_at = started
   let state = { primary_state: 'working', lifecycle: 'alive', reason: undefined }
   // Keep a finished child only when its final reply confirms a failure in this call.
@@ -145,8 +159,8 @@ async function childSnapshot(parent, sessionId, folder, file, calls) {
     type: 'state.snapshot', instance_id, occurred_at,
     payload: {
       ...state, confidence: 'inferred',
-      process: { ...parent.payload.process, shared: true },
-      topology: { parent_instance_id: parent.instance_id, link_confidence: 'explicit' },
+      process: { ...root.payload.process, shared: true },
+      topology: { parent_instance_id: parent, link_confidence: 'explicit' },
       blind_spots: ['approval_state', 'user_question', 'transient_retry', 'background_tasks'],
     },
   }
@@ -165,14 +179,25 @@ async function withChildren(parent, row, configDir) {
   if (last?.subtype === 'turn_duration' && last.pendingBackgroundAgentCount === 0) return snapshots
   const calls = currentCalls(records, row.startedAt)
   if (!calls.size) return snapshots
-  let active = 0
-  for (const file of files) {
-    const child = await childSnapshot(parent, row.sessionId, folder, file, calls)
-    if (!child) continue
-    snapshots.push(child)
-    if (child.payload.lifecycle === 'alive') active++
+  const children = await childrenByParent(folder, files)
+  let activeDirect = 0
+  const queue = [{ id: null, calls }]
+  for (const caller of queue) {
+    for (const child of children.get(caller.id) ?? []) {
+      const started = caller.calls.get(child.meta.toolUseId)
+      if (!started) continue
+      const snapshot = await childSnapshot(parent, row.sessionId, folder, child, started)
+      if (!snapshot) continue
+      snapshots.push(snapshot)
+      if (snapshot.payload.lifecycle !== 'alive') continue
+      if (caller.id === null) activeDirect++
+      if (!children.has(child.id)) continue
+      // Nested transcripts have no turnOrigin. The parent's live Agent call sets the boundary.
+      const log = await recentRecords(join(folder, 'agent-' + child.id + '.jsonl'), row.sessionId)
+      queue.push({ id: child.id, calls: agentCalls(log, started, child.id) })
+    }
   }
-  if (active && last.subtype === 'turn_duration' && last.pendingBackgroundAgentCount === active) {
+  if (activeDirect && last.subtype === 'turn_duration' && last.pendingBackgroundAgentCount === activeDirect) {
     parent.occurred_at = timestamp(last.timestamp) ?? parent.occurred_at
     parent.payload.primary_state = 'idle'
     parent.payload.reason = 'waiting_subagent'

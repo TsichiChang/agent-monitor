@@ -37,7 +37,7 @@ function permissionResult(options, { outcome, optionId }) {
   return 'unknown'
 }
 
-export function createAcpObserver({ scope, complete = true, onCoverageLost } = {}) {
+export function createAcpObserver({ scope, complete = true, onCoverageLost, childIndex } = {}) {
   function sessionId(raw) {
     if (hasText(raw)) return instanceId(scope ? `acp:${scope}:${raw}` : raw)
   }
@@ -48,6 +48,7 @@ export function createAcpObserver({ scope, complete = true, onCoverageLost } = {
   const external = new Map()
   const latest = new Map()
   const topology = new Map()
+  const nativeChildren = new Set()
   const swarmWait = new Map()
   const gaps = new Set(['background_tasks', 'process_liveness', 'transient_retry'])
   if (!complete) {
@@ -138,13 +139,37 @@ export function createAcpObserver({ scope, complete = true, onCoverageLost } = {
     }
     topology.set(child, link)
     const status = subagentState(state)
-    if (status) return report(child, status.primary_state, status.reason, 'state.snapshot')
+    if (status) {
+      nativeChildren.add(child)
+      return report(child, status.primary_state, status.reason, 'state.snapshot')
+    }
 
     const unknown = state === null || state?.state === 'unknown'
     if (unknown && !pendingFor(child).length && latest.delete(child)) onCoverageLost?.()
     if (!newLink) return []
     if (latest.has(child)) latest.get(child).payload.topology = link
     return [{ type: 'topology.linked', instance_id: child, payload: link }]
+  }
+
+  function refresh() {
+    const changes = []
+    for (const snapshot of childIndex.read()) {
+      const { instance_id: child, payload } = snapshot
+      if (nativeChildren.has(child)) continue
+      const previous = latest.get(child)?.payload
+      const linked = topology.get(child)?.parent_instance_id === payload.topology.parent_instance_id
+      topology.set(child, payload.topology)
+      if (pendingFor(child).length) {
+        previous.topology = payload.topology
+        if (!linked) changes.push({ type: 'topology.linked', instance_id: child, payload: payload.topology })
+        continue
+      }
+      if (linked && previous?.primary_state === payload.primary_state && previous.reason === payload.reason &&
+          previous.lifecycle === payload.lifecycle) continue
+      latest.set(child, snapshot)
+      changes.push(snapshot)
+    }
+    return changes
   }
 
   function toolUpdate(instance, { name, status, toolCallId }) {
@@ -183,8 +208,13 @@ export function createAcpObserver({ scope, complete = true, onCoverageLost } = {
     return []
   }
 
-  function sessionResult({ instance, method }, result, error) {
-    if (method === 'session/prompt') return promptResult(instance, result, error)
+  function sessionResult({ instance, method, rawSessionId }, result, error) {
+    if (method === 'session/prompt') {
+      const end = promptResult(instance, result, error)
+      if (!childIndex || scope) return end
+      childIndex.finish(rawSessionId)
+      return [...refresh(), ...end]
+    }
     if (error) return []
     if (method === 'session/load') {
       return report(instance, 'idle', 'unknown', 'state.snapshot', {
@@ -192,9 +222,11 @@ export function createAcpObserver({ scope, complete = true, onCoverageLost } = {
       })
     }
     if (method === 'session/close') {
+      if (!scope) childIndex?.finish(rawSessionId)
       forget(instance, requests, external, calls)
       latest.delete(instance)
       topology.delete(instance)
+      nativeChildren.delete(instance)
       swarmWait.delete(instance)
       return [{ type: 'instance.ended', instance_id: instance, payload: { reason: 'exited' } }]
     }
@@ -229,7 +261,8 @@ export function createAcpObserver({ scope, complete = true, onCoverageLost } = {
     if (method === 'session/request_permission' && instance) return permission(id, instance, params)
     if (sessionMethods.includes(method)) {
       if ((!instance && method !== 'session/new') || calls.has(id)) return []
-      calls.set(id, { method, instance })
+      calls.set(id, { method, instance, rawSessionId: params?.sessionId })
+      if (method === 'session/prompt' && !scope) childIndex?.begin(params.sessionId)
       return method === 'session/prompt' ? report(instance, 'working', 'running', 'turn.started') : []
     }
     return method ? [] : response(id, input.result, input.error)
@@ -263,5 +296,5 @@ export function createAcpObserver({ scope, complete = true, onCoverageLost } = {
     return sessionResult(call, result, error)
   }
 
-  return { observe, snapshots: () => [...latest.values()] }
+  return { observe, snapshots: () => [...latest.values()], refresh: childIndex && refresh }
 }

@@ -7,6 +7,7 @@
 - 固定 `harness: "codex"`。各来源统一使用 `instance_id: "codex:<thread_id>"`，取完整的 `Thread.id`、通知的 `threadId`、数据库的 `threads.id` 或 Rollout 的 `SessionMeta.id`。恢复同一线程沿用 ID。交互式分叉独立建 Session，`forkedFromId` 仅用于可选的 `topology.forked_from`。
 - Hook 优先取明确的 `thread_id` 或子代理 `agent_id`，确认根线程时用 `session_id`。[子代理与根共享会话 ID](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/src/hook_runtime.rs#L1195-L1226)。已知子代理和根的 ID、尚未查到直接父节点时，可填 `topology.session_hint`，省略直接父边，声明 `subagent_topology`。实例身份也不明确时跳过该信号。
 - 以 `parentThreadId`、`source.subagent.thread_spawn.parent_thread_id`、成功的 `spawnAgent` 调用双方或 `state_5.sqlite` 的 `thread_spawn_edges` 确认直接父节点。子实例的 `topology.parent_instance_id` 采用同一 ID 格式。普通消息、等待调用和共用 PID 都不足以证明派生关系。延迟关联按[拓扑规则](../03-multi-agent-topology-and-aggregation.md)处理。
+- 在 `multi_agent_v2` 下，调用方[成功创建子代理](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs#L130-L181)后发出 `subAgentActivity(kind=started)`。用外层 `threadId` 和 `agentThreadId` 关联直接父子线程。[同一活动的两个事件阶段](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/src/tools/handlers/multi_agents_v2.rs#L41-L49)共享一次关联。`interacted`、`completed`、`interrupted` 仅记录活动，子线程按自身信号收束。
 - `thread_spawn` 和有独立线程的业务子代理用 `participant`。按原生来源过滤内部 `guardian`、`review`、`compact`、`memory_consolidation`，保留用户创建的同名业务角色。能归属到父线程的前台压缩用父实例的压缩事件表达。
 
 ## 选择只读观测来源

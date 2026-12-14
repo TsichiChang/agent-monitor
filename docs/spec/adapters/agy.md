@@ -80,6 +80,8 @@
 
 子代理空闲后可被再次唤醒。核实该子会话的 `killed=1` 时按实例取消处理。父实例停止时逐项核对后代，仍在执行的实例留在原 Session。
 
+ACP 缺少子代理事件时，[镜像可以结合宿主的只读索引](../../usage/agy.md#追踪独立-acp-目录里的子代理)。在 `session/prompt` 时记录该父会话的已有后代，只跟踪本轮新增或状态发生变化的后代，逐层保留直接父 ID。以实际观察到状态变化的时间上报，子代理首次响应前索引的修改时间可能为零。原生子会话状态、挂起的审批与提问优先。`invoke_subagent` 工具返回仅表示调用已返回，子代理的执行结果需单独核实。
+
 - [ACP 子会话](https://agentclientprotocol.com/protocol/v1/subagents)是可选能力。收到 `subagent_update` 时，外层 `params.sessionId` 指向父会话，内层 `update.sessionId` 指向子会话。后续更新只修改提供的字段。子会话的 `running` 映射 `working`，`requires_action` 映射 `waiting_input`，缺少请求类别时用 `unknown`。`idle` 结合 `stopReason` 区分正常完成、中断和失败。仅知空闲时用 `idle` 快照。`unknown` 表示该源失去状态信息，核对其他来源，保留已登记请求。转发子代理的审批时，按实际所属实例上报，由 Monitor Core 提升到 Session。
 - [Workflow](https://antigravity.google/docs/dynamic-workflows/) 中的 Agent 各有独立的隐藏会话。确认调用方与执行会话的归属后建立派生边。复用同一会话跨阶段执行时沿用 ID。脚本、阶段和并行分支名只作关联线索。只看到父级 `run_workflow` 时，按可证实的工具活动或等待关系处理，声明拓扑盲区。已有独立 Agent 承担工作时避免用同一工作流的任务计数重复拉起父实例。
 - [Swarm](https://antigravity.google/docs/swarm.md) 由原会话担任协调者，保留原 Session，组内沿用同一 `group_id`，例如 `agy:swarm:<coordinatorConversationId>`。用已确认的成员名填 `member_name`，实际创建者另填直接父边。成员通过 `add` 继承上下文仍属于该组。数据库同名 `group_id`、消息提及和频道名单单独都不足以确认组归属。核实为编排辅助角色的 `narrator`、`monitor` 及其替补用 `auxiliary`，只有它们的人工等待提升到顶层。

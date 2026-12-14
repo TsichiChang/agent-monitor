@@ -44,9 +44,18 @@ async function watch(adapter, source, signal) {
 
 async function mirror(adapter, source, signal) {
   let coverageLost = false
-  const createObserver = source.harness === 'codex' ? adapter.createDaemonObserver : adapter.createAcpObserver
-  const observer = createObserver({ onCoverageLost() { coverageLost = true } })
+  const onCoverageLost = () => { coverageLost = true }
+  let observer
+  if (source.harness === 'agy') {
+    const { createChildIndex } = await import('./adapters/agy/scan.js')
+    observer = adapter.createAcpObserver({ onCoverageLost, childIndex: createChildIndex() })
+  } else {
+    observer = adapter.createDaemonObserver({ onCoverageLost })
+  }
   const connection = createPersistent(source, { snapshots: observer.snapshots })
+  const timer = observer.refresh && setInterval(() => {
+    for (const message of observer.refresh()) connection.send(message)
+  }, 1000)
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity, signal })
   try {
     for await (const line of input) {
@@ -63,6 +72,7 @@ async function mirror(adapter, source, signal) {
       }
     }
   } finally {
+    clearInterval(timer)
     await connection.close()
   }
 }

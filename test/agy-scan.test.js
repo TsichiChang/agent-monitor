@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { scan } from '../src/adapters/agy.js'
+import { createAcpObserver, scan } from '../src/adapters/agy.js'
+import { createChildIndex } from '../src/adapters/agy/scan.js'
 import { readFrame } from '../src/schema.js'
 import { encodeFrame } from '../src/wire.js'
 
@@ -88,6 +89,86 @@ test('Scanning a closed agy WAL database leaves the client directory unchanged',
   const [frame] = await run()
   assert.equal(frame.payload.primary_state, 'working')
   assert.deepEqual(readdirSync(root), files)
+})
+
+function mirroredFamily(t) {
+  const { home } = fixture(t)
+  const data = index(t, home)
+  data.add('root', { status: 'RUNNING' })
+  const observer = createAcpObserver({ childIndex: createChildIndex(data.root) })
+  const prompt = () => observer.observe({ id: 1, method: 'session/prompt', params: { sessionId: 'root' } })
+  const finish = () => observer.observe({ id: 1, result: { stopReason: 'end_turn' } })
+  return { ...data, ...observer, prompt, finish }
+}
+
+test('An ACP prompt tracks new SQLite descendants through parent completion and reconnect', t => {
+  const { root, add, db, prompt, finish, refresh, snapshots: replay } = mirroredFamily(t)
+  add('historical', { parent: 'root', status: 'RUNNING' })
+  prompt()
+  add('unrelated', { parent: 'another', status: 'RUNNING' })
+  add('child', { parent: 'root', status: 'RUNNING', modified: '0001-01-01 00:00:00+00:00' })
+  add('leaf', { parent: 'child', status: 'RUNNING' })
+  const messages = snapshots(refresh())
+  assert.deepEqual(messages.map(m => [m.instance_id, m.payload.topology.parent_instance_id]), [
+    ['agy:child', 'agy:root'], ['agy:leaf', 'agy:child'],
+  ])
+  assert.ok(messages.every(m => m.payload.primary_state === 'working'))
+  assert.deepEqual(refresh(), [])
+  finish()
+  assert.deepEqual(replay().map(m => m.payload.primary_state), ['finished', 'working', 'working'])
+  transcript(root, 'child', { type: 'PLANNER_RESPONSE' })
+  db.exec("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE' WHERE conversation_id='child'")
+  db.exec("UPDATE conversation_summaries SET killed=1 WHERE conversation_id='leaf'")
+  const [done, cancelled] = snapshots(refresh())
+  assert.equal(done.payload.reason, 'turn_completed')
+  assert.equal(cancelled.payload.reason, 'cancelled')
+  assert.deepEqual(snapshots(replay().slice(1)), [done, cancelled])
+  assert.deepEqual(refresh(), [])
+})
+
+test('An ACP child with native state or an open prompt keeps its live evidence over SQLite', t => {
+  const { add, prompt, observe, refresh, snapshots: replay } = mirroredFamily(t)
+  prompt()
+  add('child', { parent: 'root', status: 'RUNNING' })
+  add('native', { parent: 'root', status: 'RUNNING' })
+  observe({ method: 'session/update', params: { sessionId: 'root', update: {
+    sessionUpdate: 'subagent_update', sessionId: 'native', state: { state: 'requires_action' },
+  } } })
+  observe({ id: 2, method: 'session/request_permission', params: { sessionId: 'child' } })
+  refresh()
+  const [, native, child] = replay()
+  for (const snapshot of [native, child]) {
+    assert.equal(snapshot.payload.primary_state, 'waiting_input')
+    assert.equal(snapshot.payload.topology.parent_instance_id, 'agy:root')
+  }
+  assert.equal(child.payload.pending_blockers.length, 1)
+  assert.equal(native.payload.reason, 'unknown')
+})
+
+test('Only changes during an observed ACP turn wake existing children and a close stops polling', t => {
+  const { add, db, prompt, observe, refresh } = mirroredFamily(t)
+  add('child', { parent: 'root' })
+  prompt()
+  assert.deepEqual(refresh(), [])
+  db.exec("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING' WHERE conversation_id='child'")
+  assert.equal(refresh()[0].payload.primary_state, 'working')
+  observe({ id: 2, method: 'session/close', params: { sessionId: 'root' } })
+  observe({ id: 2, result: {} })
+  db.exec("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE' WHERE conversation_id='child'")
+  assert.equal(refresh()[0].payload.primary_state, 'idle')
+  add('later', { parent: 'root', status: 'RUNNING' })
+  assert.deepEqual(refresh(), [])
+})
+
+test('An unavailable ACP index leaves native prompt and cancellation events intact', t => {
+  const { home } = fixture(t)
+  writeFileSync(join(home, 'conversation_summaries.db'), 'invalid')
+  const acp = createAcpObserver({ childIndex: createChildIndex(home) })
+  const start = acp.observe({ id: 1, method: 'session/prompt', params: { sessionId: 'root' } })
+  assert.equal(start[0].type, 'turn.started')
+  assert.deepEqual(acp.refresh(), [])
+  const end = acp.observe({ id: 1, result: { stopReason: 'cancelled' } })
+  assert.equal(end[0].type, 'turn.interrupted')
 })
 
 test('Only CLI-active IDs get snapshots from uncheckpointed SQLite WAL rows across native roots', async t => {

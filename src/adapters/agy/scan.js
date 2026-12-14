@@ -7,6 +7,8 @@ import { profileDirectory } from '../profile.js'
 import { errorKind, instanceId } from './common.js'
 
 const run = promisify(execFile)
+const columns = `conversation_id, parent_conversation_id, status, not_fully_idle, killed,
+  last_modified_time, last_user_input_time, last_user_input_step_index, step_count`
 
 async function activeConversations(home, executable) {
   let stdout
@@ -111,6 +113,84 @@ function snapshot(root, row, started) {
   }
 }
 
+function descendants(root, parent) {
+  const path = join(root, 'conversation_summaries.db')
+  if (!statSync(path, { throwIfNoEntry: false })) return []
+  const db = openReadOnlyDatabase(path)
+  try {
+    return db.prepare(`
+      WITH RECURSIVE family(id) AS (
+        SELECT ?
+        UNION
+        SELECT conversation_id FROM conversation_summaries JOIN family ON parent_conversation_id = family.id
+      )
+      SELECT ${columns} FROM family JOIN conversation_summaries ON conversation_id = family.id
+      WHERE conversation_id != ?
+    `).all(parent, parent)
+  } finally {
+    db.close()
+  }
+}
+
+function childSnapshots(root, parent, before) {
+  const observedAt = new Date().toISOString()
+  const children = []
+  for (const row of descendants(root, parent)) {
+    const id = row.conversation_id
+    if (!/^[\w-]+$/.test(id) || !instanceId(id) || !instanceId(row.parent_conversation_id)) continue
+    if (before.get(id) === JSON.stringify(row)) continue
+    before.delete(id)
+    // A status change need not advance the timestamp of the last recorded step.
+    const message = snapshot(root, row, observedAt)
+    message.occurred_at = observedAt
+    children.push(message)
+  }
+  return children
+}
+
+// A new agy child can run with a zero last_modified_time until its first reply.
+// Compare rows at prompt start so old siblings, including abandoned RUNNING rows, stay out.
+export function createChildIndex(root = process.env.AGENT_MONITOR_AGY_DATA_DIR ||
+  join(profileDirectory('agy'), '.gemini', 'antigravity-cli')) {
+  const families = new Map()
+
+  function begin(parent) {
+    const active = families.get(parent)
+    if (active) {
+      active.open = true
+      return
+    }
+    try {
+      const before = new Map(descendants(root, parent).map(row => [row.conversation_id, JSON.stringify(row)]))
+      families.set(parent, { before, open: true })
+    } catch {
+      // Without a baseline we can still observe native ACP updates.
+    }
+  }
+
+  function finish(parent) {
+    const family = families.get(parent)
+    if (family) family.open = false
+  }
+
+  function read() {
+    const snapshots = []
+    for (const [parent, family] of families) {
+      try {
+        const children = childSnapshots(root, parent, family.before)
+        snapshots.push(...children)
+        const running = children.some(child => child.payload.primary_state === 'working')
+        if (!family.open && !running) families.delete(parent)
+      } catch {
+        // agy may be committing a WAL or transcript. Retry on the next poll.
+      }
+    }
+    return snapshots
+  }
+
+  return { begin, finish, read }
+}
+
 export async function scanActive({ home = profileDirectory('agy'), executable = 'agy', dataDirs } = {}) {
   const started = new Date().toISOString()
   const ids = await activeConversations(home, executable)
@@ -123,11 +203,7 @@ export async function scanActive({ home = profileDirectory('agy'), executable = 
     if (!dataDirs && !statSync(path, { throwIfNoEntry: false })) continue
     const db = openReadOnlyDatabase(path)
     try {
-      const query = db.prepare(`
-        SELECT conversation_id, parent_conversation_id, status, not_fully_idle, killed, last_modified_time,
-               last_user_input_time, last_user_input_step_index, step_count
-        FROM conversation_summaries WHERE conversation_id = ?
-      `)
+      const query = db.prepare(`SELECT ${columns} FROM conversation_summaries WHERE conversation_id = ?`)
       for (const id of ids) {
         const row = query.get(id)
         if (!row) continue
