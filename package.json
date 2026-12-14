@@ -7,6 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
+    "setup": "node bin/agent-monitor.js setup",
     "test": "node --test",
     "prepare": "node scripts/compile-schemas.js",
     "conformance": "node --test test/schema.test.js test/conformance.test.js test/adapter-examples.test.js"

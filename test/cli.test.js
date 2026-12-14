@@ -17,6 +17,8 @@ function run(args, input = '', env = {}) {
 test('The CLI lists observation commands and rejects unintended input', () => {
   const { stdout, status } = run(['--help'])
   assert.equal(status, 0)
+  assert.match(stdout, /setup/)
+  assert.match(stdout, /uninstall/)
   assert.match(stdout, /status/)
   assert.match(stdout, /serve/)
   assert.match(stdout, /hook/)

@@ -48,3 +48,12 @@ export {
   parseStatusArgs,
   runStatus,
 } from './status.js'
+export {
+  SETUP_USAGE,
+  UNINSTALL_USAGE,
+  assertSupportedPlatform,
+  parseSetupArgs,
+  parseUninstallArgs,
+  runSetup,
+  runUninstall,
+} from './cli.js'

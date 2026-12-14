@@ -29,6 +29,29 @@ node bin/agent-monitor.js serve | jq --unbuffered -c \
 
 ## 接入真实客户端
 
+### 一键自动接入
+
+在 macOS 或 Linux 的仓库根目录直接运行一键接入命令（新克隆仓库尚未执行 `npm ci` 也可直接启动）。命令会自动探测本机 `PATH` 中已安装的 **Harness**（`claude`、`codex`、`agy`、`pi`）与配置目录，按需安装依赖或编译校验器，预览待变更文件并在写入前备份至 `~/.agent-monitor/backups/<timestamp>/`。
+
+```sh
+npm run setup
+node bin/agent-monitor.js setup --dry-run
+node bin/agent-monitor.js status
+node bin/agent-monitor.js uninstall
+```
+
+常用参数（均支持 `--flag value` 与 `--flag=value`）：
+
+- `--harness <list>`：指定目标 **Harness**，可逗号分隔或多次传入（例如 `--harness claude,codex`）。
+- `--dry-run`：仅展示探测结果与待变更文件摘要，不执行依赖安装或文件写盘。
+- `--yes` / `-y`：非交互自动确认（跳过所有确认提示；未指定 `--harness` 时，`setup` 默认接入 `PATH` 中存在的 **Harness**，`uninstall` 默认清理当前已接入的 **Harness**）。
+- `--hook-runtime <node|bun>`（仅 `setup`）：指定写入 Hook 与状态栏配置的执行器，默认使用当前 `node` 绝对路径；指定 `bun` 时需本机 `PATH` 存在 `bun`。
+- `--sync`（仅 `setup`）：按下方约定对 `claude` / `codex` 的 `SessionStart`、`UserPromptSubmit`、`Stop`、`SessionEnd` 移除 `async` 并追加 `--sync`。
+
+合并写入会保留已有其他配置项与自定义 Hook 组，重复执行 `setup` 保持幂等；`uninstall` 仅精准移除受管条目并在修改或删除前自动备份。若需手动配置或了解各端细节，可继续查看下表与各端文档。
+
+### 手动配置与各端说明
+
 | 客户端 | 实时信号 | 启动时已有的会话 |
 | --- | --- | --- |
 | [Claude Code](docs/usage/claude.md) | Settings Hooks | `scan claude` 或 `watch claude`，读取 `claude agents --json --all` |
