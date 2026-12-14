@@ -17,12 +17,14 @@ function run(args, input = '', env = {}) {
 test('The CLI lists observation commands and rejects unintended input', () => {
   const { stdout, status } = run(['--help'])
   assert.equal(status, 0)
+  assert.match(stdout, /status/)
   assert.match(stdout, /serve/)
   assert.match(stdout, /hook/)
   assert.match(stdout, /mirror/)
   assert.equal(run(['control', 'claude']).status, 1)
   assert.equal(run(['scan', '../file']).status, 1)
   assert.equal(run(['scan', 'codex', '--sync']).status, 1)
+  assert.equal(run(['status', '--harness', 'invalid']).status, 1)
 })
 
 test('Hook failures stay silent, and agy can continue its own permission checks offline', () => {

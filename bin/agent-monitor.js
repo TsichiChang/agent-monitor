@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 const usage = [
+  'agent-monitor status [--harness <list>]      查看依赖与四端接入状态',
   'agent-monitor serve                         持续输出规范状态快照（NDJSON）',
   'agent-monitor hook claude|codex|agy [--sync] 从标准输入读取一次 Hook',
   'agent-monitor statusline agy                旁路读取一份状态栏输入',
@@ -72,6 +73,10 @@ async function forward() {
 
 async function main() {
   if (!command || command === '--help' || command === '-h') return console.log(usage)
+  if (command === 'status') {
+    const { runStatus } = await import('../src/setup/status.js')
+    return runStatus(process.argv.slice(3))
+  }
   if (!isValidInvocation()) throw new Error(usage)
   if (command === 'serve') {
     const { serve } = await import('../src/serve.js')
