@@ -179,7 +179,7 @@ function readThreadRow(threadQuery, threadId) {
   return internal(row.source, row.threadSource) ? undefined : row
 }
 
-async function scanWriters(writers, stateDb, historyDb, scannedAt) {
+async function scanWriters(writers, stateDb, historyDb, scannedAt, onIncomplete) {
   const threadQuery = stateDb.prepare(`
     SELECT t.id, t.rollout_path, t.source, t.thread_source AS threadSource, t.cwd, t.model,
       t.cli_version AS cliVersion, t.updated_at, t.history_mode, e.parent_thread_id AS parentThreadId
@@ -192,17 +192,21 @@ async function scanWriters(writers, stateDb, historyDb, scannedAt) {
   const latestTurnQuery = historyDb && prepareLatestTurnQuery(historyDb)
 
   const snapshots = []
+  let firstFailure
   for (const [threadId, pid] of writers) {
-    const row = readThreadRow(threadQuery, threadId)
-    if (!row) continue
-
     let turn
     try {
+      const row = readThreadRow(threadQuery, threadId)
+      if (!row) continue
       turn = await readLatestTurn(row, latestTurnQuery)
       snapshots.push(buildDiskSnapshot(row, turn, pid, scannedAt))
     } catch (error) {
+      // A process may hold locks for transient threads that never enter the
+      // index. Other writers are independently readable, even on cold start.
       error.unreadableTurn = instance(threadId)
-      throw error
+      firstFailure ??= error
+      onIncomplete?.(error.unreadableTurn)
+      continue
     }
 
     // A closed child contributes only errors that occurred during the parent's current turn.
@@ -218,10 +222,12 @@ async function scanWriters(writers, stateDb, historyDb, scannedAt) {
       snapshots.push(buildDiskSnapshot(child, failedTurn, undefined, scannedAt, 'ended'))
     }
   }
+  // A completely unreadable scan must never look like a successful empty one.
+  if (firstFailure && !snapshots.length) throw firstFailure
   return snapshots
 }
 
-export async function scan({ home = profileDirectory('codex'), signal } = {}) {
+export async function scan({ home = profileDirectory('codex'), signal, onIncomplete } = {}) {
   const scannedAt = new Date().toISOString()
   const writers = await listActiveWriters(home, signal)
   const stateDb = openReadOnlyDatabase(join(home, 'state_5.sqlite'))
@@ -229,7 +235,7 @@ export async function scan({ home = profileDirectory('codex'), signal } = {}) {
   try {
     const historyPath = join(home, 'thread_history_1.sqlite')
     if (existsSync(historyPath)) historyDb = openReadOnlyDatabase(historyPath)
-    return await scanWriters(writers, stateDb, historyDb, scannedAt)
+    return await scanWriters(writers, stateDb, historyDb, scannedAt, onIncomplete)
   } finally {
     stateDb.close()
     historyDb?.close()

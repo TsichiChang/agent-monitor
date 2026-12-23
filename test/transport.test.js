@@ -555,3 +555,22 @@ test('A large read-only scan crosses multiple drains without restarting or endin
   assert.equal(frames.at(-2).payload.snapshot_count, states.length)
   assert.deepEqual(frames.filter(f => f.instance_id).map(f => f.instance_id), states.map(f => f.instance_id))
 })
+
+test('a reconnect cannot promote a partial cache into a full reconciliation', async t => {
+  const { core, path, endpoint } = await endpointFor(t)
+  let scope = 'full'
+  const adapter = createPersistent(pi, { path, snapshots: () => [snapshot], snapshotScope: () => scope })
+  t.after(() => adapter.close())
+  await t.waitFor(() => assert.equal(core.frames.length, 4))
+  assert.equal(readFrames(core)[1].payload.scope, 'full')
+  await endpoint.close()
+  scope = 'partial'
+  const next = receiver()
+  const restarted = await listen(next, { path })
+  t.after(() => restarted.close())
+  await t.waitFor(() => assert.ok(next.frames.length >= 4), { timeout: 2000 })
+  const [, start, , end] = readFrames(next)
+  assert.equal(start.payload.reason, 'reconnect')
+  assert.equal(start.payload.scope, 'partial')
+  assert.deepEqual(end.payload, { ...start.payload, snapshot_count: 1 })
+})

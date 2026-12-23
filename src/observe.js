@@ -10,22 +10,24 @@ const MIRROR_REFRESH_MS = 1000
 
 async function scan(adapter, signal) {
   const started = new Date().toISOString()
-  const snapshots = await adapter.scan({ signal })
-  return snapshots.map(message => ({ ...message, occurred_at: message.occurred_at ?? started }))
+  let scope = 'full'
+  const rows = await adapter.scan({ signal, onIncomplete: () => { scope = 'partial' } })
+  const snapshots = rows.map(message => ({ ...message, occurred_at: message.occurred_at ?? started }))
+  return { snapshots, scope }
 }
 
-function pollerSource(harness, command) {
-  const profile = hash('sha256', profileDirectory(harness)).slice(0, 16)
+function pollerSource(harness, command, directory = profileDirectory(harness)) {
+  const profile = hash('sha256', directory).slice(0, 16)
   return { harness, adapter_id: `${harness}-${command}-${profile}`, source_kind: 'poller' }
 }
 
 // Embedded watchers can start before a Harness is installed. An explicit CLI
 // watch still reports an initial scan failure to its caller.
 export async function watch(harness, {
-  signal, path, intervalMs = WATCH_INTERVAL_MS, retryInitialScan = false,
+  signal, path, intervalMs = WATCH_INTERVAL_MS, retryInitialScan = false, scanner,
 }) {
-  const adapter = await import(`./adapters/${harness}.js`)
-  const source = pollerSource(harness, 'watch')
+  const adapter = scanner ?? await import(`./adapters/${harness}.js`)
+  const source = pollerSource(harness, 'watch', scanner?.profile)
   let current
   let connection
 
@@ -38,7 +40,7 @@ export async function watch(harness, {
       if (!connection && !retryInitialScan) throw error
       // Never reconcile an incomplete scan as empty. Stop heartbeats and
       // report a known unreadable turn once until a full scan succeeds.
-      const previous = current?.find(message => message.instance_id === error?.unreadableTurn)
+      const previous = current?.snapshots.find(message => message.instance_id === error?.unreadableTurn)
       current = undefined
       if (!previous) return
       const blind_spots = [...new Set([...(previous.payload.blind_spots ?? []), 'turn_boundary'])]
@@ -47,11 +49,12 @@ export async function watch(harness, {
     }
     if (signal.aborted) return
     current = next
-    if (connection) return connection.sync(current)
+    if (connection) return connection.sync()
     connection = createPersistent(source, {
       path,
-      snapshots: () => current,
-      canHeartbeat: () => current !== undefined,
+      snapshots: () => current?.snapshots,
+      snapshotScope: () => current?.scope,
+      canHeartbeat: () => current?.scope === 'full',
     })
   }
 
@@ -108,8 +111,8 @@ export async function observe(command, harness) {
   if (command === 'scan') {
     const adapter = await import(`./adapters/${harness}.js`)
     const source = pollerSource(harness, command)
-    const snapshots = await scan(adapter)
-    const batch = { sync_id: randomUUID(), reason: 'bootstrap', scope: 'full' }
+    const { snapshots, scope } = await scan(adapter)
+    const batch = { sync_id: randomUUID(), reason: 'bootstrap', scope }
     await sendOnce(source, [
       { type: 'adapter.sync_start', payload: batch },
       ...snapshots.map(row => ({ ...row, payload: { ...row.payload, sync_id: batch.sync_id } })),

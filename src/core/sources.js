@@ -112,17 +112,25 @@ export class Sources {
 
     // Commit the connection only after epoch and sequence checks accept the handshake.
     if (type === 'adapter.hello') this.#connections.set(connectionId, connection)
-    if (connection) connection.expires = now + this.#leaseMs
-
     const batch = this.#batches.get(connectionId)
+    // A partial poll says nothing about writers outside this batch. Keep their
+    // existing deadlines, even when another writer is readable on every poll.
+    const scope = type === 'adapter.sync_start' ? payload.scope : batch?.scope
+    const partialPoll = frame.source_kind === 'poller' && scope === 'partial'
+    const expires = now + this.#leaseMs
+    if (connection && !partialPoll) connection.expires = expires
     const replay = type === 'state.snapshot' && (payload.sync_id || batch?.adapter_id === adapter_id)
     // A persistent stream spans reconnects. A Hook's ordered batch ends with its socket.
-    return { connection, batch, replay, stream: connection?.epoch ?? connectionId }
+    return { connection, batch, replay, stream: connection?.epoch ?? connectionId, rowExpiry: partialPoll ? expires : undefined }
   }
 
-  observe(node, { adapter_id, payload }, { connection, batch, replay }, accepted) {
+  observe(node, { adapter_id, payload }, { connection, batch, replay, rowExpiry }, accepted) {
     // A coarse replay can restore the lease while the reducer keeps a more precise state.
     if (connection) {
+      if (rowExpiry !== undefined) {
+        connection.rowExpiries ??= new WeakMap()
+        connection.rowExpiries.set(node, rowExpiry)
+      }
       node.sources.set(adapter_id, connection)
       node.graceUntil = undefined
     }

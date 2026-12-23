@@ -230,6 +230,29 @@ export function createChildIndex(
   return { begin, finish, read }
 }
 
+// The host can establish liveness independently of the CLI listing. Both
+// paths use the same native turn evidence and never read titles or previews.
+export function readConversationSnapshots(root, ids, scannedAt, onIncomplete) {
+  const db = openReadOnlyDatabase(join(root, 'conversation_summaries.db'))
+  const found = new Map()
+  try {
+    const query = db.prepare(`SELECT ${SUMMARY_COLUMNS} FROM conversation_summaries WHERE conversation_id = ?`)
+    for (const id of ids) {
+      const row = query.get(id)
+      if (!row) continue
+      try {
+        found.set(id, buildConversationSnapshot(root, row, scannedAt))
+      } catch (error) {
+        if (!onIncomplete) throw error
+        onIncomplete(instanceId(id))
+      }
+    }
+  } finally {
+    db.close()
+  }
+  return found
+}
+
 export async function scanActive({ home = profileDirectory('agy'), executable = 'agy', dataDirs, signal } = {}) {
   const scannedAt = new Date().toISOString()
   const activeIds = await listActiveConversationIds(home, executable, signal)
@@ -242,17 +265,9 @@ export async function scanActive({ home = profileDirectory('agy'), executable = 
     const path = join(root, 'conversation_summaries.db')
     if (!dataDirs && !existsSync(path)) continue
 
-    const db = openReadOnlyDatabase(path)
-    try {
-      const query = db.prepare(`SELECT ${SUMMARY_COLUMNS} FROM conversation_summaries WHERE conversation_id = ?`)
-      for (const id of activeIds) {
-        const row = query.get(id)
-        if (!row) continue
-        if (found.has(id)) throw new Error('Ambiguous agy conversation index')
-        found.set(id, buildConversationSnapshot(root, row, scannedAt))
-      }
-    } finally {
-      db.close()
+    for (const [id, snapshot] of readConversationSnapshots(root, activeIds, scannedAt)) {
+      if (found.has(id)) throw new Error('Ambiguous agy conversation index')
+      found.set(id, snapshot)
     }
   }
 

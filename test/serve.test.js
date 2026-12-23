@@ -224,3 +224,30 @@ test('an already closed parent cannot leave an orphaned listener', { timeout: 30
   assert(!existsSync(path))
   assert.equal(output.readableLength, 0)
 })
+
+test('two host profiles for one harness reconcile their own sessions independently', { timeout: 5000 }, async t => {
+  const home = await mkdtemp('/tmp/agent-profiles-')
+  const parentInput = new PassThrough()
+  const output = new PassThrough()
+  let latest = []
+  const lines = createInterface({ input: output })
+  lines.on('line', line => { latest = JSON.parse(line).sessions })
+  const present = new Set(['main', 'other'])
+  const scanners = [...present].map(id => ({
+    harness: 'agy', profile: home + '/' + id,
+    scan: async () => present.has(id) ? [{
+      type: 'state.snapshot', instance_id: 'agy:' + id, payload: { primary_state: 'working', lifecycle: 'alive' },
+    }] : [],
+  }))
+  const serving = serve({ path: home + '/in.sock', parentInput, output, scanners, scanIntervalMs: 40 })
+  t.after(async () => {
+    parentInput.end()
+    await serving
+    output.end()
+    await rm(home, { recursive: true, force: true })
+  })
+  const state = id => latest.find(item => item.root_instance_id === 'agy:' + id)?.aggregated_state
+  await t.waitFor(() => assert.deepEqual([state('main'), state('other')], ['working', 'working']))
+  present.delete('other')
+  await t.waitFor(() => assert.deepEqual([state('main'), state('other')], ['working', 'stale']))
+})

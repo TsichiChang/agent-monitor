@@ -25,10 +25,10 @@ function expireLeases(node, now) {
   let latestExpiry
   for (const [adapterId, connection] of node.sources) {
     if (!connection || connection.expires > now) continue
+    const expires = Math.max(connection.expires, connection.rowExpiries?.get(node) ?? connection.expires)
+    if (expires > now) continue
     node.sources.set(adapterId, undefined)
-    if (latestExpiry === undefined || connection.expires > latestExpiry) {
-      latestExpiry = connection.expires
-    }
+    if (latestExpiry === undefined || expires > latestExpiry) latestExpiry = expires
   }
   return latestExpiry
 }

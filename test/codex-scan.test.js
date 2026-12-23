@@ -320,6 +320,30 @@ async function scanner(t, home, command = 'watch') {
   return { batch, advance(ms = 5000) { child.send(ms) } }
 }
 
+test('a transient unindexed writer does not hide indexed sessions or trigger full reconciliation', async t => {
+  const { home, locks, state } = fixture(t)
+  const path = join(home, 'live.jsonl')
+  addThread(state, 'live', path, 'cli', 'legacy')
+  writeFileSync(path, rollout('live', { type: 'task_started', turn_id: 'a' }))
+  const releaseTransient = await hold(t, locks, 'transient')
+  await hold(t, locks, 'live')
+  assert.deepEqual((await scan(home)).map(row => row.instance_id), ['codex:live'])
+
+  for (const command of ['scan', 'watch']) {
+    const monitor = await scanner(t, home, command)
+    const partial = await monitor.batch()
+    assert.equal(partial.find(f => f.type === 'adapter.sync_start').payload.scope, 'partial')
+    assert.equal(partial.at(-1).payload.scope, 'partial')
+    const rows = partial.filter(f => f.type === 'state.snapshot')
+    assert.deepEqual(rows.map(r => [r.instance_id, r.payload.primary_state]), [['codex:live', 'working']])
+    if (command === 'watch') {
+      await releaseTransient()
+      monitor.advance()
+      assert.equal((await monitor.batch()).at(-1).payload.scope, 'full')
+    }
+  }
+})
+
 test('Codex watch keeps the last turn through a partial write and resumes full scans on recovery', async t => {
   const { home, locks, state } = fixture(t)
   const path = join(home, 'live.jsonl')

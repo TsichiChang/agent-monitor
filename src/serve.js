@@ -7,7 +7,9 @@ import { listen } from './transport.js'
 
 // Consumers read NDJSON on stdout. The ingest socket remains strictly one-way.
 // Only an embedded monitor ties its lifetime to a parent pipe and runs scanners.
-export async function serve({ path, harnesses = [], scanIntervalMs, parentInput, output = process.stdout } = {}) {
+export async function serve({
+  path, harnesses = [], scanners = [], scanIntervalMs, parentInput, output = process.stdout,
+} = {}) {
   if (parentInput?.readableEnded || parentInput?.destroyed || output.destroyed || output.writableEnded) return
   const core = new MonitorCore({ probe: probeProcess })
   const controller = new AbortController()
@@ -71,9 +73,10 @@ export async function serve({ path, harnesses = [], scanIntervalMs, parentInput,
       publish()
     }, 100)
 
-    const watchers = [...new Set(harnesses)].map(harness =>
-      watch(harness, { signal, path, intervalMs: scanIntervalMs, retryInitialScan: true })
-    )
+    const options = { signal, path, intervalMs: scanIntervalMs, retryInitialScan: true }
+    const watchers = [...new Set(harnesses)].map(harness => watch(harness, options))
+    // Host-managed profiles have independent caches and reconciliation scopes.
+    for (const scanner of scanners) watchers.push(watch(scanner.harness, { ...options, scanner }))
     settled = Promise.allSettled(watchers)
     publish()
     await stopped

@@ -712,6 +712,28 @@ test('persistent blind spots survive ordinary progress and temporary ones clear 
   assert.deepEqual(instance('hook').blind_spots, [])
 })
 
+test('repeated partial polling only renews the sessions actually observed', () => {
+  const { send, advance, instance } = monitor({ leaseMs: 100 })
+  const poller = { harness: 'codex', source_kind: 'poller' }
+  const active = { primary_state: 'working', lifecycle: 'alive' }
+  send('adapter.hello', { connection_mode: 'persistent', adapter_epoch: 'a' }, poller)
+  send('state.snapshot', active, poller)
+  send('state.snapshot', active, { ...poller, instance_id: 'missing' })
+  for (const id of ['first', 'second']) {
+    advance(45)
+    const batch = { sync_id: id, scope: 'partial', reason: 'resync' }
+    send('adapter.sync_start', batch, poller)
+    send('state.snapshot', { ...active, sync_id: id }, poller)
+    send('adapter.sync_end', { ...batch, snapshot_count: 1 }, poller)
+    assert.equal(instance('missing').primary_state, 'working')
+  }
+  advance(10)
+  assert.equal(instance('missing').reason, 'heartbeat_timeout')
+  assert.equal(instance().primary_state, 'working')
+  advance(90)
+  assert.equal(instance().reason, 'heartbeat_timeout')
+})
+
 test('a partial or incomplete sync keeps missing instances and a full sync respects current observations', () => {
   const { core, send, advance, instance } = monitor()
   const batch = { sync_id: 'scan', reason: 'resync', scope: 'full' }

@@ -103,6 +103,7 @@ export async function sendOnce(source, messages, { path = socketPath(), timeoutM
 export function createPersistent(source, {
   path = socketPath(),
   snapshots = () => [],
+  snapshotScope,
   defaultBlindSpots,
   heartbeatMs = 10_000,
   canHeartbeat = () => true,
@@ -133,7 +134,11 @@ export function createPersistent(source, {
   function sync(messages, scope = 'full', reason = 'resync') {
     if (!online || closePromise) return
     try {
-      if (messages === undefined) messages = snapshots()
+      if (messages === undefined) {
+        messages = snapshots()
+        // Never promote a partial scan to a full one on bootstrap or reconnect.
+        if (snapshotScope?.() === 'partial') scope = 'partial'
+      }
     } catch {
       return
     }

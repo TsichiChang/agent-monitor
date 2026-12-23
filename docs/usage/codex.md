@@ -46,8 +46,10 @@ JSON
 
 运行 `node bin/agent-monitor.js scan codex` 执行一次扫描，或用 `node bin/agent-monitor.js watch codex` 持续核对。默认目录为 `$CODEX_HOME` 或 `~/.codex`。扫描依赖 Python 3 标准库。macOS 使用 `F_GETLK` 查询独占写锁，Linux 通过 `/proc/locks` 匹配设备和 inode。macOS 的 flock 查询返回 PID -1，因此省略进程指纹。
 
-扫描只读打开 `state_5.sqlite` 和可用的 `thread_history_1.sqlite`，从投影记录的字节位置补读当前 Rollout。历史文件和父边本身只提供上下文。锁消失后，下次完整扫描由 Monitor Core 核对其他活源。缺少写锁目录、主库或活跃线程的回合证据时，扫描报错并跳过本次全量对账。磁盘来源无法确认实时审批、提问或重试，后台任务也需要独立的等待证据。
+扫描只读打开 `state_5.sqlite` 和可用的 `thread_history_1.sqlite`，从投影记录的字节位置补读当前 Rollout。历史文件和父子关系本身只提供上下文。磁盘来源无法确认实时审批、提问或重试，后台任务也需要独立的等待证据。
 
-`scan` 和 `watch` 的来源 ID 分别包含配置目录绝对路径的摘要。多个配置目录各自对账。首次扫描失败时命令报错退出。监听期间扫描失败时跳过本次全量对账，继续按原间隔重试。已知线程的回合记录暂时不可读时，首次失败会保留上次状态和时间，并用局部快照标记 `turn_boundary`。连续失败期间暂停心跳和快照回放，避免旧状态持续续租。下一次完整扫描成功后恢复上报。
+- 写锁可能早于索引记录出现。部分线程缺少索引或暂时读不到回合时，`scan` 和 `watch` 以 `scope: "partial"` 发送可读会话。只有本次确认的会话会延长有效期。重连后仍按部分扫描回放，避免把没读到的会话当成已退出。
+- 下次完整扫描时，Monitor Core 会对缺失的会话核对其他活跃来源。`scan` 和 `watch` 按配置目录分别核对，不会相互清除会话。
+- 写锁目录或主库不可用、所有活跃线程都无法读取时，扫描失败。首次运行命令会报错退出。已在运行的 `watch` 暂停心跳和回放，按原间隔重试。能识别失败线程时，会保留上次状态和时间并报告一次 `turn_boundary`，表示暂时无法确认回合是否结束。
 
-模块导出 `hook(input)`、`createDaemonObserver()` 和异步 `scan({ home })`。隔离测试可把 `home` 指向临时 Codex 目录。每个镜像使用独立的观察器，调用 `observe(input)` 得到增量消息，调用 `snapshots()` 取得重连快照。直接使用观察器时，传入 `onCoverageLost: () => connection.sync()`，并让连接的 `snapshots` 回调读取观察器缓存。命令行默认接收完整镜像。宿主只能复制部分请求时，在集成代码中用 `createDaemonObserver({ complete: false })`，快照会省略全量阻塞列表。发送前由共享传输层校验、脱敏并截断摘要。
+模块导出 `hook(input)`、`createDaemonObserver()` 和异步 `scan({ home, onIncomplete })`。可选回调 `onIncomplete` 会报告未能读取的实例编号。隔离测试可把 `home` 指向临时 Codex 目录。每个镜像使用独立的观察器，调用 `observe(input)` 得到增量消息，调用 `snapshots()` 取得重连快照。直接使用观察器时，传入 `onCoverageLost: () => connection.sync()`，并让连接的 `snapshots` 回调读取观察器缓存。命令行默认接收完整镜像。宿主只能复制部分请求时，在集成代码中用 `createDaemonObserver({ complete: false })`，快照会省略全量阻塞列表。发送前由共享传输层校验、脱敏并截断摘要。
