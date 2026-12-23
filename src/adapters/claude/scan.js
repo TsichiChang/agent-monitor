@@ -249,6 +249,7 @@ let previousScan
 
 export async function scan({
   command = 'claude',
+  signal,
   now = Date.now,
   fingerprint = identifyProcess,
   configDir = profileDirectory('claude'),
@@ -257,6 +258,7 @@ export async function scan({
   let rowsList
   try {
     const { stdout } = await runCommand(command, ['agents', '--json', '--all'], {
+      signal,
       timeout: 5000,
       maxBuffer: 8 * 1024 * 1024,
       env: { ...process.env, CLAUDE_CONFIG_DIR: configDir },

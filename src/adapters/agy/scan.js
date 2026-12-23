@@ -20,11 +20,12 @@ const SCAN_BLIND_SPOTS = [
 const SUMMARY_COLUMNS = `conversation_id, parent_conversation_id, status, not_fully_idle, killed,
   last_modified_time, last_user_input_time, last_user_input_step_index, step_count`
 
-async function listActiveConversationIds(home, executable) {
+async function listActiveConversationIds(home, executable, signal) {
   let stdout
   try {
     const result = await runCommand(executable, ['conversations', 'list', '--limit', '0'], {
       env: { ...process.env, HOME: home, NO_COLOR: '1' },
+      signal,
       timeout: 5000,
       maxBuffer: 8 * 1024 * 1024,
     })
@@ -229,9 +230,9 @@ export function createChildIndex(
   return { begin, finish, read }
 }
 
-export async function scanActive({ home = profileDirectory('agy'), executable = 'agy', dataDirs } = {}) {
+export async function scanActive({ home = profileDirectory('agy'), executable = 'agy', dataDirs, signal } = {}) {
   const scannedAt = new Date().toISOString()
-  const activeIds = await listActiveConversationIds(home, executable)
+  const activeIds = await listActiveConversationIds(home, executable, signal)
   if (!activeIds.length) return []
 
   const roots = dataDirs ?? DEFAULT_DATA_DIRS.map(name => join(home, '.gemini', name))

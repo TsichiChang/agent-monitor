@@ -1,43 +1,97 @@
+import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
 import { MonitorCore } from './core.js'
+import { watch } from './observe.js'
 import { probeProcess } from './process.js'
 import { listen } from './transport.js'
 
-// Consumers read snapshots on stdout. The ingest socket remains strictly one-way.
-export async function serve() {
+// Consumers read NDJSON on stdout. The ingest socket remains strictly one-way.
+// Only an embedded monitor ties its lifetime to a parent pipe and runs scanners.
+export async function serve({ path, harnesses = [], scanIntervalMs, parentInput, output = process.stdout } = {}) {
+  if (parentInput?.readableEnded || parentInput?.destroyed || output.destroyed || output.writableEnded) return
   const core = new MonitorCore({ probe: probeProcess })
+  const controller = new AbortController()
+  const { signal } = controller
   let previous
   let blocked = false
+  let queued = false
+
   function publish() {
-    if (blocked || previous === core.revision) return
+    if (signal.aborted || blocked || previous === core.revision) return
     previous = core.revision
-    if (!process.stdout.write(JSON.stringify(core.snapshot()) + '\n')) {
+    if (!output.write(JSON.stringify(core.snapshot()) + '\n')) {
       blocked = true
-      process.stdout.once('drain', () => {
-        blocked = false
-        publish()
-      })
+      output.once('drain', resume)
     }
   }
 
-  const endpoint = await listen({
-    ingest(frame, id) { core.ingest(frame, id); publish() },
-    eof(id) { core.eof(id); publish() },
-    record(counter) { core.record(counter) },
-  })
-  const timer = setInterval(() => {
-    core.tick()
-    publish()
-  }, 100)
-
-  let closing
-  function stop() {
-    if (closing) return closing
-    clearInterval(timer)
-    closing = endpoint.close()
-    return closing
+  // Coalesce snapshot rows decoded together, without waiting for the end
+  // of a slow or interrupted sync. Live events still publish synchronously.
+  function publishSnapshots() {
+    if (queued) return
+    queued = true
+    queueMicrotask(() => {
+      queued = false
+      publish()
+    })
   }
+
+  function resume() {
+    blocked = false
+    publish()
+  }
+
+  const stop = () => controller.abort()
+  const stopped = once(signal, 'abort')
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
-  process.stdout.once('error', stop)
-  publish()
+  output.once('error', stop)
+  output.once('close', stop)
+  parentInput?.once('end', stop)
+  parentInput?.once('close', stop)
+  parentInput?.once('error', stop)
+  parentInput?.resume()
+
+  let endpoint
+  let timer
+  let settled
+  try {
+    endpoint = await listen({
+      ingest(frame, id) {
+        core.ingest(frame, id)
+        if (frame?.type === 'state.snapshot' && frame.payload?.sync_id) publishSnapshots()
+        else publish()
+      },
+      eof(id) { core.eof(id); publish() },
+      record(counter) { core.record(counter) },
+    }, { path })
+    if (signal.aborted) return
+    timer = setInterval(() => {
+      core.tick()
+      publish()
+    }, 100)
+
+    const watchers = [...new Set(harnesses)].map(harness =>
+      watch(harness, { signal, path, intervalMs: scanIntervalMs, retryInitialScan: true })
+    )
+    settled = Promise.allSettled(watchers)
+    publish()
+    await stopped
+  } finally {
+    stop()
+    clearInterval(timer)
+    output.off('drain', resume)
+    parentInput?.pause()
+    // A running CLI scan can take seconds. Do not delay closing the socket
+    // beyond the parent's shutdown budget while waiting for adapter.bye.
+    if (settled) await Promise.race([settled, delay(120, undefined, { ref: false })])
+    await endpoint?.close()
+    process.off('SIGINT', stop)
+    process.off('SIGTERM', stop)
+    output.off('error', stop)
+    output.off('close', stop)
+    parentInput?.off('end', stop)
+    parentInput?.off('close', stop)
+    parentInput?.off('error', stop)
+  }
 }

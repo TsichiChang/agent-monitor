@@ -27,6 +27,20 @@ node bin/agent-monitor.js serve | jq --unbuffered -c \
   '.sessions[] | select(.archived == false) | {session_id, aggregated_state, attention_instances}'
 ```
 
+### 在宿主进程中运行
+
+命令行的 `serve` 默认只接收事件。宿主应用也可以直接调用 [`serve()`](src/serve.js)，指定要定期扫描的客户端。下面的示例在父进程关闭标准输入时停止扫描并释放 socket。
+
+```js
+import { serve } from './src/serve.js'
+
+await serve({ parentInput: process.stdin, harnesses: ['claude', 'codex', 'agy'] })
+```
+
+内置扫描首次失败时会重试。命令行单独运行 `watch` 时，首次失败会报错退出。运行中扫描失败时，已有会话按原有存活规则处理，避免把读取失败当成空列表。
+
+同一次读取收到的批量扫描记录会合并输出。即使扫描尚未结束，已确认的会话也能显示。回合开始和结束等实时事件仍逐条输出。输出管道阻塞时，恢复后只补发最新快照。
+
 ## 接入真实客户端
 
 ### 一键自动接入

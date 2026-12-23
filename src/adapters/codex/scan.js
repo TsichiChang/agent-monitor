@@ -44,10 +44,11 @@ for file in os.scandir(sys.argv[1]):
 print(json.dumps(active))
 `
 
-async function listActiveWriters(home) {
+async function listActiveWriters(home, signal) {
   const locksDir = join(home, 'thread-writer-locks')
   try {
     const { stdout } = await runCommand('python3', ['-I', '-S', '-c', LOCK_PROBE_SCRIPT, locksDir], {
+      signal,
       timeout: 5000,
     })
     return new Map(JSON.parse(stdout))
@@ -220,9 +221,9 @@ async function scanWriters(writers, stateDb, historyDb, scannedAt) {
   return snapshots
 }
 
-export async function scan({ home = profileDirectory('codex') } = {}) {
+export async function scan({ home = profileDirectory('codex'), signal } = {}) {
   const scannedAt = new Date().toISOString()
-  const writers = await listActiveWriters(home)
+  const writers = await listActiveWriters(home, signal)
   const stateDb = openReadOnlyDatabase(join(home, 'state_5.sqlite'))
   let historyDb
   try {
