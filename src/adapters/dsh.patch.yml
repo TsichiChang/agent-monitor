@@ -1,0 +1,3 @@
+- insert:
+    - id: agent-monitor-dsh
+      name: ./dsh.js

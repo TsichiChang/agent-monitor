@@ -63,7 +63,7 @@ export function formatStatusReport(report) {
       .join(', ')
 
     lines.push(`- ${item.harness}: ${item.status}`)
-    lines.push(`  executable: ${item.executablePath ?? 'not found'}`)
+    if (item.usesCLI) lines.push(`  executable: ${item.executablePath ?? 'not found'}`)
     lines.push(`  config: ${configSummary}`)
 
     for (const file of item.files) {

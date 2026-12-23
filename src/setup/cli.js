@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
-import { HARNESSES, parseHarnessList } from './constants.js'
+import { HARNESSES, SCAN_HARNESSES, harnessDefinition, isDsh, parseHarnessList } from './constants.js'
 import { quoteShellArg } from './commands.js'
 import { findExecutable, resolveContext } from './detect.js'
 import { applyPlan, inspectAll, planSetup, planUninstall } from './plan.js'
@@ -10,7 +10,7 @@ const SUPPORTED_PLATFORMS = new Set(['darwin', 'linux'])
 
 export const SETUP_USAGE = [
   'agent-monitor setup [options]',
-  '  --harness <list>           指定目标 Harness（claude,codex,agy,pi，可逗号分隔或多次传入）',
+  '  --harness <list>           指定目标 Harness（' + HARNESSES.join(',') + '，可逗号分隔或多次传入）',
   '  --dry-run                  仅展示探测结果与待变更计划，不安装依赖也不写盘',
   '  --yes, -y                  非交互自动确认',
   '  --hook-runtime <node|bun>  指定写入配置使用的执行器（默认 node）',
@@ -20,7 +20,7 @@ export const SETUP_USAGE = [
 
 export const UNINSTALL_USAGE = [
   'agent-monitor uninstall [options]',
-  '  --harness <list>           指定目标 Harness（claude,codex,agy,pi，可逗号分隔或多次传入）',
+  '  --harness <list>           指定目标 Harness（' + HARNESSES.join(',') + '，可逗号分隔或多次传入）',
   '  --dry-run                  仅展示探测结果与待移除计划，不写盘也不删除文件',
   '  --yes, -y                  非交互自动确认',
   '  --help, -h                 显示帮助信息',
@@ -213,7 +213,7 @@ function formatDetectionTable(report, selectedSet, { operation, dryRun }) {
       .map(dir => `${dir.path} (${dir.exists ? '已存在' : '不存在'})`)
       .join(', ')
     lines.push(`  [${mark}] ${index + 1}. ${item.harness} | 状态: ${item.status}`)
-    lines.push(`      可执行文件: ${execText}`)
+    if (item.usesCLI) lines.push(`      可执行文件: ${execText}`)
     lines.push(`      配置目录: ${dirText}`)
   })
 
@@ -275,7 +275,7 @@ function formatPlanPreview(plan, repo, { dryRun }) {
 
 function isBlockingHarnessPlan(harnessPlan) {
   if (harnessPlan.status === 'invalid_config') return true
-  if (harnessPlan.harness === 'pi' && harnessPlan.status === 'conflict') return true
+  if (harnessPlan.status === 'conflict' && harnessPlan.files.every(file => file.action === 'skip')) return true
   return false
 }
 
@@ -284,7 +284,7 @@ function collectBlockingErrors(plan) {
   for (const harnessPlan of plan.harnesses) {
     if (!isBlockingHarnessPlan(harnessPlan)) continue
     for (const file of harnessPlan.files) {
-      if (file.status === 'invalid_config' || (harnessPlan.harness === 'pi' && file.status === 'conflict')) {
+      if (file.status === 'invalid_config' || file.status === 'conflict') {
         errors.push(`${harnessPlan.harness} (${file.path}): ${file.reason}`)
       }
     }
@@ -293,8 +293,7 @@ function collectBlockingErrors(plan) {
 }
 
 function isHarnessActiveAfterSetup(harnessPlan) {
-  if (harnessPlan.status === 'invalid_config') return false
-  if (harnessPlan.harness === 'pi' && harnessPlan.status === 'conflict') return false
+  if (isBlockingHarnessPlan(harnessPlan)) return false
   return harnessPlan.files.some(
     file => file.action === 'create' || file.action === 'update' || file.status === 'installed',
   )
@@ -345,6 +344,9 @@ function formatSetupPostGuidance(plan, applied, context) {
           }
         }
         lines.push('  * 若已有 ACP 宿主使用 `mirror agy`，注意同一会话只选一处报回合起止。')
+      } else if (isDsh(harnessPlan.harness)) {
+        const client = harnessDefinition(harnessPlan.harness)
+        lines.push(`- ${client.shortLabel}  ${client.setupHint}`)
       } else if (harnessPlan.harness === 'pi') {
         lines.push('- pi:')
         lines.push('  * 下次启动 `pi` 自动生效，无需单独运行 `watch`。')
@@ -355,7 +357,7 @@ function formatSetupPostGuidance(plan, applied, context) {
     const baseCmd = `${quoteShellArg(context.nodePath)} ${quoteShellArg(cliPath)}`
     const watchHarnesses = activePlans
       .map(item => item.harness)
-      .filter(name => name === 'claude' || name === 'codex' || name === 'agy')
+      .filter(name => SCAN_HARNESSES.includes(name))
 
     lines.push('', '启动命令（可直接复制执行）:')
     lines.push(`  启动 Monitor Core 监听: ${baseCmd} serve`)
@@ -395,7 +397,7 @@ async function promptHarnessSelection(promptSession, report, initialSelected, { 
   while (true) {
     stdout.write(formatDetectionTable(report, selected, { operation, dryRun }))
     const answer = await promptSession.ask(
-      '输入编号(1-4)或 Harness 名称切换勾选（空格/逗号分隔，all 全选，none 清空），直接回车确认，输入 q 取消: ',
+      '输入编号(1-' + items.length + ')或 Harness 名称切换勾选（空格/逗号分隔，all 全选，none 清空），直接回车确认，输入 q 取消: ',
     )
     if (answer === null) {
       return null
@@ -550,7 +552,7 @@ async function runFlow(operation, argv = [], options = {}) {
       }
     }
 
-    const plan = operation === 'setup'
+    let plan = operation === 'setup'
       ? await planSetup({
           ...context,
           bunPath: report.bunPath,
@@ -579,7 +581,7 @@ async function runFlow(operation, argv = [], options = {}) {
     }
 
     const fix = operation === 'setup' ? repoFixCommand(report.repo) : null
-    const blockingErrors = collectBlockingErrors(plan)
+    let blockingErrors = collectBlockingErrors(plan)
 
     if (!plan.hasChanges && !fix) {
       if (blockingErrors.length > 0) {
@@ -640,6 +642,13 @@ async function runFlow(operation, argv = [], options = {}) {
         stderr,
       })
       repoCommandRan = fix.label
+      // A fresh checkout can list tools without dependencies, but existing
+      // DSH profiles need the YAML parser before we can safely plan changes.
+      if (plan.hasErrors && selectedHarnesses.some(isDsh)) {
+        plan = await planSetup({ ...context, bunPath: report.bunPath, harnesses: selectedHarnesses, runtime, sync })
+        blockingErrors = collectBlockingErrors(plan)
+        stdout.write(formatPlanPreview(plan, { ...report.repo, status: 'ready' }, { dryRun: false }))
+      }
     }
 
     if (!plan.hasChanges) {

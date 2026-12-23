@@ -3,7 +3,7 @@
 const usage = [
   'agent-monitor setup [options]               一键探测并接入本机 Harness',
   'agent-monitor uninstall [options]           精准卸载受管配置并保留自定义项',
-  'agent-monitor status [--harness <list>]     查看依赖与四端接入状态',
+  'agent-monitor status [--harness <list>]     查看依赖与各端接入状态',
   'agent-monitor serve                         持续输出规范状态快照（NDJSON）',
   'agent-monitor hook claude|codex|agy [--sync] 从标准输入读取一次 Hook',
   'agent-monitor statusline agy                旁路读取一份状态栏输入',

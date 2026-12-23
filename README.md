@@ -1,6 +1,6 @@
 # Agent Monitor
 
-在本机观察 Claude Code、Codex、Antigravity 和 pi。各端 Adapter 把原生信号送到同一个 Unix socket，Monitor Core 按实例归约，并输出每个 Session 的聚合状态。所有输入、审批和进程管理都留给原客户端。
+在本机观察 Claude Code、Codex、Antigravity、pi 和 DeepSeek Harness 的 Web、Desktop 两端。各端 Adapter 把原生信号送到同一个 Unix socket，Monitor Core 按实例归约，并输出每个 Session 的聚合状态。所有输入、审批和进程管理都留给原客户端。
 
 ## 跑通一个回合
 
@@ -45,9 +45,11 @@ await serve({ parentInput: process.stdin, harnesses: ['claude', 'codex', 'agy'] 
 
 ## 接入真实客户端
 
+`setup`、`status` 和 `uninstall` 处理 [`src/harnesses.json`](src/harnesses.json) 中标记为 `setup` 的工具。[DSH Web 与 Desktop](docs/usage/dsh.md) 分别使用 `dsh` 和 `dsh-desktop`，可以独立接入、查看状态和移除。
+
 ### 一键自动接入
 
-在 macOS 或 Linux 的仓库根目录直接运行一键接入命令（新克隆仓库尚未执行 `npm ci` 也可直接启动）。命令会自动探测本机 `PATH` 中已安装的 **Harness**（`claude`、`codex`、`agy`、`pi`）与配置目录，按需安装依赖或编译校验器，预览待变更文件并在写入前备份至 `~/.agent-monitor/backups/<timestamp>/`。
+在 macOS 或 Linux 的仓库根目录直接运行一键接入命令（新克隆仓库尚未执行 `npm ci` 也可直接启动）。命令会自动探测本机 `PATH` 中已安装的 **Harness**（`claude`、`codex`、`agy`、`pi`、`dsh`），并通过 Desktop 的配置目录识别 DSH Desktop。接入程序按需安装依赖或编译校验器，预览待变更文件并在写入前备份至 `~/.agent-monitor/backups/<timestamp>/`。
 
 ```sh
 npm run setup
@@ -60,7 +62,7 @@ node bin/agent-monitor.js uninstall
 
 - `--harness <list>`：指定目标 **Harness**，可逗号分隔或多次传入（例如 `--harness claude,codex`）。
 - `--dry-run`：仅展示探测结果与待变更文件摘要，不执行依赖安装或文件写盘。
-- `--yes` / `-y`：非交互自动确认（跳过所有确认提示；未指定 `--harness` 时，`setup` 默认接入 `PATH` 中存在的 **Harness**，`uninstall` 默认清理当前已接入的 **Harness**）。
+- `--yes` / `-y`：跳过确认提示。未指定 `--harness` 时，`setup` 默认接入 `PATH` 中的工具和已有配置目录的 DSH Desktop，`uninstall` 默认清理已接入的工具。
 - `--hook-runtime <node|bun>`（仅 `setup`）：指定写入 Hook 与状态栏配置的执行器，默认使用当前 `node` 绝对路径；指定 `bun` 时需本机 `PATH` 存在 `bun`。
 - `--sync`（仅 `setup`）：按下方约定对 `claude` / `codex` 的 `SessionStart`、`UserPromptSubmit`、`Stop`、`SessionEnd` 移除 `async` 并追加 `--sync`。
 
@@ -73,6 +75,8 @@ node bin/agent-monitor.js uninstall
 | [Claude Code](docs/usage/claude.md) | Settings Hooks | `scan claude` 或 `watch claude`，读取 `claude agents --json --all` |
 | [Codex](docs/usage/codex.md) | Hooks 或已有宿主转发的 app-server 消息 | `scan codex` 或 `watch codex`，核对系统写锁和线程记录 |
 | [Antigravity](docs/usage/agy.md) | Hooks、CLI 状态栏或已有宿主转发的 ACP 消息 | `scan agy` 或 `watch agy`，按活跃列表核对会话库 |
+| [DSH Web](docs/usage/dsh.md) | Web 配置自动加载只读插件，也支持临时 `--patch` | 读取当前 Agent 和待处理请求，重连时发送快照 |
+| [DSH Desktop](docs/usage/dsh.md) | 完全退出并重新打开应用，Desktop Host 自动加载插件 | 单独上报桌面会话和待处理请求 |
 | [pi](docs/usage/pi.md) | 在 pi 中加载只读 Extension | 从扩展内存发送快照，断线后自动重连 |
 
 - 在 Hook 配置中使用 Node 和脚本的绝对路径。用 `node -p process.execPath` 确认 Node 路径。`hook` 和 `statusline` 读取单次标准输入，观测端离线时直接退出。`AGENT_MONITOR_DISABLED=1` 可临时停用 Adapter。
@@ -119,4 +123,4 @@ npm test
 npm run conformance
 ```
 
-[主规范](docs/spec/README.md)定义六态、拓扑、探活和传输。[四端映射](docs/spec/adapters/README.md)说明各来源的能力与盲区。[一致性向量](conformance/v1/README.md)使用虚拟时钟、探活结果和分类结果验证行为。测试默认使用本地输入和临时 socket。
+[主规范](docs/spec/README.md)定义六态、拓扑、探活和传输。[各端映射](docs/spec/adapters/README.md)说明各来源的能力与盲区。[一致性向量](conformance/v1/README.md)使用虚拟时钟、探活结果和分类结果验证行为。测试默认使用本地输入和临时 socket。

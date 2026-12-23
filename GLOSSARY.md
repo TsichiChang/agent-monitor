@@ -7,7 +7,7 @@
 ### Core Concepts
 
 **Harness**:
-被观测的 AI Coding Agent 运行时宿主或工具形态（v1 覆盖 `claude`、`codex`、`agy`、`pi`），本身独立运行且不由协议托管。
+被观测的 AI Coding Agent 运行时宿主或工具形态（如 `claude`、`codex`、`agy`、`pi`、`dsh` 和 `dsh-desktop`），本身独立运行且不由协议托管。
 _Avoid_: CLI, runtime, backend, agent tool
 
 **Agent Instance**:

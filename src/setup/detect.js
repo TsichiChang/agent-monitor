@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { profileDirectory } from '../adapters/profile.js'
-import { HARNESSES } from './constants.js'
+import { HARNESSES, harnessDefinition } from './constants.js'
 
 const DEFAULT_REPO_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 
@@ -81,6 +81,16 @@ export async function checkRepoDependencies(options = {}) {
 
 export function harnessPaths(harness, options = {}) {
   const { homeDir, env } = resolveContext(options)
+  const profile = harnessDefinition(harness)?.dshProfile
+  if (profile) {
+    const root = env.DSH_HOME?.trim() ? env.DSH_HOME : join(homeDir, '.dsh')
+    const expanded = root === '~' || root.startsWith('~/') ? join(homeDir, root.slice(1)) : root
+    const configDir = resolve(expanded, 'profiles', profile)
+    return {
+      configDirs: [configDir],
+      targetFiles: [{ role: profile, path: join(configDir, 'cordis.patch.yml') }],
+    }
+  }
   switch (harness) {
     case 'claude': {
       const configDir = profileDirectory('claude', { homeDir, env })
@@ -122,8 +132,9 @@ export function harnessPaths(harness, options = {}) {
 export async function detectHarness(harness, options = {}) {
   const context = resolveContext(options)
   const { configDirs, targetFiles } = harnessPaths(harness, context)
+  const usesCLI = harnessDefinition(harness)?.usesCLI !== false
   const [executablePath, dirStates] = await Promise.all([
-    findExecutable(harness, context.pathEnv),
+    usesCLI ? findExecutable(harness, context.pathEnv) : null,
     Promise.all(configDirs.map(async path => ({ path, exists: await isDirectory(path) }))),
   ])
 
@@ -134,7 +145,8 @@ export async function detectHarness(harness, options = {}) {
     configDirs: dirStates,
     existingConfigDirs,
     hasConfigDir: existingConfigDirs.length > 0,
-    defaultSelected: Boolean(executablePath),
+    usesCLI,
+    defaultSelected: usesCLI ? Boolean(executablePath) : existingConfigDirs.length > 0,
     targetFiles,
   }
 }

@@ -1,0 +1,8 @@
+[
+  { "id": "claude", "displayName": "Claude Code", "shortLabel": "Claude", "setup": true, "scan": true, "processHost": true, "nativeID": "firstSegment", "driverAliases": ["claudeagent"] },
+  { "id": "codex", "displayName": "Codex", "setup": true, "scan": true, "processHost": true, "desktopHost": "codexDesktop" },
+  { "id": "agy", "displayName": "Antigravity", "shortLabel": "AGY", "setup": true, "scan": true, "processHost": true, "driverAliases": ["antigravity"] },
+  { "id": "pi", "displayName": "Pi", "setup": true, "processHost": true, "nativeID": "omitPID" },
+  { "id": "dsh", "displayName": "DeepSeek Harness Web", "shortLabel": "DSH Web", "dshProfile": "web", "setup": true, "setupHint": "下次运行 dsh web 时自动加载只读插件，无需再加 --patch。", "launch": ["dsh", "web", "--patch", "src/adapters/dsh.patch.yml"] },
+  { "id": "dsh-desktop", "displayName": "DeepSeek Harness Desktop", "shortLabel": "DSH Desktop", "dshProfile": "desktop", "setup": true, "usesCLI": false, "setupHint": "完全退出并重新打开 DSH Desktop 后生效。与 Web 配置相互独立。" }
+]

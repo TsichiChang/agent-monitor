@@ -1,4 +1,9 @@
-export const HARNESSES = ['claude', 'codex', 'agy', 'pi']
+import catalog from '../harnesses.json' with { type: 'json' }
+
+export const HARNESSES = catalog.filter(entry => entry.setup).map(entry => entry.id)
+export const SCAN_HARNESSES = catalog.filter(entry => entry.scan).map(entry => entry.id)
+export const harnessDefinition = id => catalog.find(entry => entry.id === id)
+export const isDsh = id => Boolean(harnessDefinition(id)?.dshProfile)
 
 export const CLAUDE_EVENTS = [
   'SessionStart',

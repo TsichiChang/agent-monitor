@@ -5,6 +5,7 @@ import {
   CLAUDE_EVENTS,
   CODEX_EVENTS,
   HARNESSES,
+  isDsh,
   SYNC_EVENTS,
 } from './constants.js'
 import {
@@ -14,6 +15,7 @@ import {
   parseManagedPiExtension,
 } from './commands.js'
 import { detectEnvironment, findExecutable, harnessPaths, resolveContext } from './detect.js'
+import { inspectDshFile, planDsh, verifyDshFile } from './dsh.js'
 import {
   atomicWriteFile,
   backupFile,
@@ -618,10 +620,11 @@ async function inspectHarnessInternal(harness, context, commands) {
     }
   }
 
-  if (harness === 'pi') {
+  if (harness === 'pi' || isDsh(harness)) {
     const filePath = targetFiles[0].path
-    const readResult = await readTextFile(filePath)
-    const file = inspectPiFile(filePath, readResult, commands.piContent)
+    const file = isDsh(harness)
+      ? await inspectDshFile(targetFiles[0], context.repoDir)
+      : inspectPiFile(filePath, await readTextFile(filePath), commands.piContent)
     return {
       harness,
       status: file.status,
@@ -692,6 +695,7 @@ export async function inspectAll(options = {}) {
 
 function planHarnessSetup(inspected, commands) {
   const { harness, files } = inspected
+  if (isDsh(harness)) return planDsh(inspected, 'setup')
 
   // Corrupt JSON or unreadable target file blocks any write for this harness.
   if (inspected.status === 'invalid_config') {
@@ -908,6 +912,7 @@ function planHarnessSetup(inspected, commands) {
 
 function planHarnessUninstall(inspected) {
   const { harness, files } = inspected
+  if (isDsh(harness)) return planDsh(inspected, 'uninstall')
 
   if (inspected.status === 'invalid_config') {
     const invalidReason = inspected.invalidFiles.map(f => f.reason).join('; ')
@@ -1224,6 +1229,7 @@ export async function applyPlan(plan, options = {}) {
       continue
     }
 
+    if (isDsh(file.harness)) await verifyDshFile(file)
     if ((file.action === 'update' || file.action === 'delete') && file.exists) {
       const backupPath = await backupFile(file.path, { backupDir, homeDir })
       backups.push({ sourcePath: file.path, backupPath })

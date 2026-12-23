@@ -637,24 +637,30 @@ test('Fresh repo without node_modules can run setup --yes via CLI subprocess and
     await mkdir(homeDir, { recursive: true })
     await cp(join(REPO_ROOT, 'package.json'), join(freshRepo, 'package.json'))
     await cp(join(REPO_ROOT, 'bin'), join(freshRepo, 'bin'), { recursive: true })
+    await cp(join(REPO_ROOT, 'src', 'harnesses.json'), join(freshRepo, 'src', 'harnesses.json'))
     await cp(join(REPO_ROOT, 'src', 'setup'), join(freshRepo, 'src', 'setup'), { recursive: true })
     await cp(join(REPO_ROOT, 'src', 'adapters', 'profile.js'), join(freshRepo, 'src', 'adapters', 'profile.js'))
 
-    // Fake npm that records invocation and creates node_modules + src/validators.cjs
+    const patch = join(homeDir, '.dsh/profiles/web/cordis.patch.yml')
+    await mkdir(dirname(patch), { recursive: true })
+    await writeFile(patch, '# original\n[]\n')
+    // Fake npm makes the YAML parser available after initial discovery.
     await createFakeExecutable(
       binDir,
       'npm',
-      `#!/bin/sh\necho "$PWD|$*" >> '${npmLog}'\nmkdir -p "$PWD/node_modules" "$PWD/src"\necho "module.exports = {}" > "$PWD/src/validators.cjs"\n`,
+      `#!/bin/sh\necho "$PWD|$*" >> '${npmLog}'\nmkdir -p "$PWD/node_modules" "$PWD/src"\ncp -R '${join(REPO_ROOT, 'node_modules', 'yaml')}' "$PWD/node_modules/yaml"\necho "module.exports = {}" > "$PWD/src/validators.cjs"\n`,
     )
     await createFakeExecutable(binDir, 'pi')
+    await createFakeExecutable(binDir, 'dsh')
 
     const res = runCli(['setup', '--yes'], {
       bin: join(freshRepo, 'bin', 'agent-monitor.js'),
       cwd: freshRepo,
-      env: { HOME: homeDir, PATH: `${binDir}:/usr/bin:/bin` },
+      env: { HOME: homeDir, DSH_HOME: join(homeDir, '.dsh'), PATH: `${binDir}:/usr/bin:/bin` },
     })
     assert.equal(res.status, 0, res.stderr)
 
+    assert.match(await readFile(patch, 'utf8'), /agent-monitor-dsh/)
     const logContent = (await readFile(npmLog, 'utf8')).trim()
     assert.equal(logContent, `${await realpath(freshRepo)}|ci`)
     assert.equal(await exists(join(freshRepo, 'src', 'validators.cjs')), true)

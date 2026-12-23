@@ -163,7 +163,7 @@ test('Shell quoting, command recognition and pi extension parsing handle spaces 
   assert.equal(parseManagedPiExtension("import foo from 'bar'\nexport default foo\n"), null)
 })
 
-test('Four-harness initial setup preserves user fields, stays idempotent, migrates paths and switches runtime/sync', async () => {
+test('Managed setup preserves user fields, stays idempotent, migrates paths and switches runtime/sync', async () => {
   const root = await makeTempDir()
   try {
     const homeDir = join(root, 'home')
@@ -208,7 +208,7 @@ test('Four-harness initial setup preserves user fields, stays idempotent, migrat
     const plan1 = await planSetup(baseCtx)
     assert.equal(plan1.hasChanges, true)
     const res1 = await applyPlan(plan1)
-    assert.equal(res1.created.length, 1) // pi extension created
+    assert.equal(res1.created.length, 3) // pi extension, DSH Web and Desktop profiles
     assert.equal(res1.updated.length, 4) // claude, codex, agy hooks, agy settings updated
     assert.equal(res1.backups.length, 4)
 
@@ -507,7 +507,7 @@ test('Precision uninstall removes only managed entries, preserves post-install u
       now: () => new Date('2026-12-14T14:00:00.000Z'),
     }
 
-    // Install all 4 harnesses from scratch
+    // Install all managed harnesses from scratch
     await applyPlan(await planSetup(ctx))
 
     // Simulate user adding custom configs AFTER setup
@@ -527,14 +527,14 @@ test('Precision uninstall removes only managed entries, preserves post-install u
     agySettings.theme = 'light'
     await writeJson(agySettingsPath, agySettings)
 
-    // Uninstall all 4
+    // Uninstall all managed harnesses
     const uninstallCtx = { ...ctx, now: () => new Date('2026-12-14T14:05:00.000Z') }
     const uninstallPlan = await planUninstall(uninstallCtx)
     const res = await applyPlan(uninstallPlan)
 
     assert.equal(res.updated.length, 4)
-    assert.equal(res.deleted.length, 1) // pi extension deleted
-    assert.equal(res.backups.length, 5)
+    assert.equal(res.deleted.length, 3) // pi extension and both generated DSH patches
+    assert.equal(res.backups.length, 7)
 
     // Claude preserves editor + user Stop hook, cleans all other 18 empty event arrays
     const claudeAfter = await readJson(claudePath)
@@ -566,7 +566,7 @@ test('Precision uninstall removes only managed entries, preserves post-install u
     const piBackup = join(res.backupDir, '.pi', 'agent', 'extensions', 'agent-monitor.js')
     assert.equal(await exists(piBackup), true)
 
-    // Inspecting after uninstall shows all 4 not_installed
+    // Inspecting after uninstall shows all managed harnesses not_installed
     const afterAll = await inspectAll(uninstallCtx)
     for (const h of afterAll.harnesses) assert.equal(h.status, 'not_installed')
   } finally {
@@ -584,7 +584,7 @@ test('dryRun mode produces full plan summary with zero filesystem writes', async
     const plan = await planSetup(ctx)
     const result = await applyPlan(plan, { dryRun: true })
     assert.equal(result.dryRun, true)
-    assert.equal(result.created.length, 5)
+    assert.equal(result.created.length, 7)
     assert.equal(result.backups.length, 0)
     assert.deepEqual(await readdir(homeDir), [])
   } finally {
@@ -604,6 +604,7 @@ test('CLI status subcommand works without ajv/node_modules, filters by --harness
     await mkdir(homeDir, { recursive: true })
     await writeJson(join(bareRepo, 'package.json'), { name: 'agent-monitor', type: 'module' })
     await cp(BIN_PATH, join(bareRepo, 'bin', 'agent-monitor.js'))
+    await cp(join(REPO_ROOT, 'src', 'harnesses.json'), join(bareRepo, 'src', 'harnesses.json'))
     await cp(join(REPO_ROOT, 'src', 'adapters', 'profile.js'), join(bareRepo, 'src', 'adapters', 'profile.js'))
     await cp(join(REPO_ROOT, 'src', 'setup'), join(bareRepo, 'src', 'setup'), { recursive: true })
 
@@ -629,6 +630,8 @@ test('CLI status subcommand works without ajv/node_modules, filters by --harness
     assert.match(fullRun.stdout, /- codex: not_installed/)
     assert.match(fullRun.stdout, /- agy: not_installed/)
     assert.match(fullRun.stdout, /- pi: not_installed/)
+    assert.match(fullRun.stdout, /- dsh: not_installed/)
+    assert.match(fullRun.stdout, /- dsh-desktop: not_installed/)
 
     // Supports --harness filtering
     const filteredRun = spawnSync(process.execPath, [BIN_PATH, 'status', '--harness', 'claude,codex'], {
