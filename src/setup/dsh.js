@@ -27,8 +27,7 @@ async function readPatch(path) {
   return readTextFile(path)
 }
 
-// JSON flow mappings are valid YAML. Keep one self-contained row so edits to
-// the rest of the profile (comments, !!js, anchors, whitespace) stay verbatim.
+// Insert a self-contained flow mapping, leaving the rest of the YAML verbatim.
 function entry(name) {
   return JSON.stringify({ insert: [{ id, name }] })
 }
@@ -68,24 +67,42 @@ async function edit(text, desired, exists) {
     return { status: 'not_installed', setup: prefix + added + text.slice(at) }
   }
 
-  const name = item.getIn(['insert', 0, 'name'])
-  if (matches !== 1 || typeof name !== 'string' || !isAbsolute(name) || !name.endsWith('/' + modulePath)) return conflict
+  const pathNode = item.getIn(['insert', 0, 'name'], true)
+  const name = pathNode?.value
+  if (matches !== 1 || pathNode?.type !== 'QUOTE_DOUBLE' ||
+    typeof name !== 'string' || !isAbsolute(name) || !name.endsWith('/' + modulePath)) return conflict
   const [start, end] = item.range
-  const original = entry(name)
-  if (text.slice(start, end) !== original) return conflict
-  const from = list.flow ? start : start - 2
-  const owned = (list.flow ? original + ', ' : '- ' + original + ' ') + marker
-  if (!text.startsWith(owned, from)) return conflict
-  const created = text.startsWith('-file', from + owned.length)
-  const line = owned + (created ? '-file' : '') + eol
-  if (!text.startsWith(line, from)) return conflict
-
-  const before = text.slice(0, from)
-  let after = text.slice(from + line.length)
+  // DSH folds paths (including backslash continuations) when saving preferences.
+  // Check the decoded path above and only allow whitespace in the surrounding
+  // generated syntax. Extra settings, comments, tags or anchors are not ours.
+  const [pathStart, pathEnd] = pathNode.range
+  const shape = text.slice(start, pathStart) + '""' + text.slice(pathEnd, end)
+  if (shape.replace(/[ \t\r\n]/g, '') !== entry('')) return conflict
+  if (!list.flow && text.slice(start - 2, start) !== '- ') return conflict
+  const before = text.slice(0, list.flow ? start : start - 2)
+  const suffix = (list.flow ? ', ' : ' ') + marker
+  const tail = text.slice(end)
+  const created = tail.startsWith(suffix + '-file')
+  const line = suffix + (created ? '-file' : '') + eol
+  let after
+  if (tail.startsWith(line)) {
+    after = tail.slice(line.length)
+  } else if (list.flow && list.items.length === 1 && list.comment?.trim() === marker.slice(2) &&
+    tail.trim() === '] ' + marker) {
+    // With an initially empty [] the emitter can attach our comment to ']'.
+    after = ']' + (tail.endsWith(eol) ? eol : '')
+  } else if (!list.flow && item === list.items[0] && doc.comment?.trim() === marker.slice(2) &&
+    tail.startsWith(eol) && tail.endsWith(eol + marker + eol)) {
+    // Converting that same [] to a block list moves the marker below the new
+    // client settings. Remove only the first entry and the standalone marker.
+    after = tail.slice(eol.length, -(marker.length + eol.length))
+  } else {
+    return conflict
+  }
   const indent = before.slice(before.lastIndexOf('\n') + 1)
   if (!list.flow && indent && after.startsWith(indent)) after = after.slice(indent.length)
   const remainder = before + after
-  const setup = text.slice(0, start) + row + text.slice(end)
+  const setup = text.slice(0, pathStart) + JSON.stringify(desired) + text.slice(pathEnd)
   return {
     status: name === desired ? 'installed' : 'outdated',
     setup,

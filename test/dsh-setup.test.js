@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { parse } from 'yaml'
+import { parse, parseDocument } from 'yaml'
 import { applyPlan, inspectAll, planSetup, planUninstall } from '../src/setup/index.js'
 
 async function fixture(t, original) {
@@ -63,6 +63,52 @@ test('DSH preserves default and custom YAML, private fields, comments, line endi
     assert(!JSON.stringify(await inspectAll(ctx)).includes('PRIVATE'))
     await applyPlan(await planUninstall(ctx))
     assert.equal(await read(), original)
+  }
+})
+
+test('DSH can reformat the plugin and move its comment when saving client settings', async t => {
+  for (const original of [undefined, '# Web\n[]\n', '- id: first\n', '[{id: first}]\n']) {
+    const { ctx, read, file, status } = await fixture(t, original)
+    ctx.repoDir = join(ctx.homeDir, 'Library/Application Support/AgentDeck/agent-monitor')
+    await applyPlan(await planSetup(ctx))
+    const doc = parseDocument(await read())
+    // The client expands the sequence and appends preferences after first use.
+    doc.contents.flow = false
+    doc.contents.add({ id: 'ui-chat', config: { access: 'standard' } })
+    const saved = doc.toString().replace('\n# agent-monitor:dsh\n', '\n\n# agent-monitor:dsh\n')
+    await writeFile(file, saved)
+    assert.equal(await status(), 'installed')
+    assert.equal((await planSetup(ctx)).hasChanges, false)
+    assert.equal(await read(), saved)
+    ctx.repoDir += ' moved'
+    assert.equal(await status(), 'outdated')
+    await applyPlan(await planSetup(ctx))
+    assert.equal(await status(), 'installed')
+    await applyPlan(await planUninstall(ctx))
+    assert.deepEqual(parse(await read()), parse(saved).slice(1))
+    assert.doesNotMatch(await read(), /agent-monitor:dsh/)
+    assert.equal(await status(), 'not_installed')
+  }
+})
+
+test('DSH retains other entries after wrapping a flow list, without claiming user-edited plugins', async t => {
+  for (const original of ['[]\n', '[{id: other}]\n']) {
+    const { ctx, read, file, status } = await fixture(t, original)
+    await applyPlan(await planSetup(ctx))
+    const saved = parseDocument(await read()).toString()
+    for (const modified of [
+      saved.replace('# agent-monitor:dsh', '# custom'),
+      saved.replace('"id":', '"disabled": true, "id":'),
+    ]) {
+      await writeFile(file, modified)
+      assert.equal(await status(), 'conflict')
+      assert.equal((await planUninstall(ctx)).hasChanges, false)
+    }
+    await writeFile(file, saved)
+    assert.equal(await status(), 'installed')
+    await applyPlan(await planUninstall(ctx))
+    assert.deepEqual(parse(await read()), parse(original))
+    assert.doesNotMatch(await read(), /agent-monitor:dsh/)
   }
 })
 
