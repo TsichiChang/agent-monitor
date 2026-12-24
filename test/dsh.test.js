@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
+import { EventEmitter, on } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import test from 'node:test'
 import { apply } from '../src/adapters/dsh.js'
@@ -11,7 +11,7 @@ function agent(id, status = 'idle', header = {}) {
   return { id, status, session: { id, header: { cwd: '/project', ...header } } }
 }
 
-async function setup(t, initial = [], requests = []) {
+async function setup(t, initial = [], requests = [], status) {
   const dir = mkdtempSync('/tmp/am-dsh-')
   const path = dir + '/ingest.sock'
   for (const [key, value] of Object.entries({ AGENT_MONITOR_SOCKET: path, AGENT_MONITOR_DISABLED: '' })) {
@@ -45,6 +45,11 @@ async function setup(t, initial = [], requests = []) {
   await connect()
   const ctx = {
     agents: { list: () => initial },
+    inject(names, start) {
+      if (!status) return
+      assert.deepEqual(names, ['sessionStatus'])
+      start({ sessionStatus: status, effect: fn => t.after(fn()) })
+    },
     typertGateway: { getPendingRemoteEvents: () => [...requests] },
     on(name, fn) { bus.on(name, fn) },
     effect(start) { dispose = start() },
@@ -122,6 +127,7 @@ test('DSH aggregates only explicit subagents and keeps forks independent', async
   const m = await setup(t, [main, child, fork], [{ agentId: 'child', event: 'approval/request' }])
   await m.expect('main', 'waiting_input')
   await m.expect('fork', 'idle')
+  assert.equal(m.row('fork').instances[0].forked_from, 'dsh:main')
   assert.equal(m.row('main').instances.length, 2)
   assert.equal(m.row('child'), undefined)
   m.turn(fork, 'turn/end', { turn: 3, reason: { kind: 'forked' } })
@@ -130,6 +136,77 @@ test('DSH aggregates only explicit subagents and keeps forks independent', async
   await t.waitFor(() => assert.equal(m.row('main').counts_by_state.finished, 1))
   assert.equal(m.row('fork').aggregated_state, 'idle')
   assert.equal(m.row('main').attention_instances.length, 0)
+})
+
+test('DSH seeded forks own their live turns and nested agents, even without a source ID', async t => {
+  const main = agent('main')
+  const branch = agent('branch', 'idle', { isSeeded: true })
+  branch.session.firstLiveSeq = 12
+  const nested = agent('nested', 'idle', { isSeeded: true, parentSession: 'branch' })
+  const worker = agent('worker', 'running', { isSeeded: true, origin: 'subagent', parentSession: 'nested' })
+  const m = await setup(t, [main, branch])
+  m.bus.emit('agent/created', { agent: nested })
+  m.bus.emit('agent/created', { agent: worker })
+  m.bus.emit('session/event', branch.session, { type: 'turn/start', seq: 1, data: { turn: 1 } })
+  m.bus.emit('session/event', branch.session, { type: 'turn/end', seq: 9, data: { turn: 1, reason: { kind: 'completed' } } })
+  m.turn(main, 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await m.expect('main', 'finished')
+  assert.equal(m.row('branch').aggregated_state, 'idle')
+  assert.equal(m.row('branch').instances[0].role, 'fork')
+  assert.equal(m.row('branch').instances[0].forked_from, undefined)
+  assert.equal(m.row('nested').instances.length, 2)
+  const root = () => m.row('nested').instances.find(i => i.instance_id === 'dsh:nested')
+  assert.equal(root().forked_from, 'dsh:branch')
+  assert.equal(root().parent_instance_id, null)
+  m.bus.emit('session/event', branch.session, { type: 'turn/start', seq: 12, data: { turn: 2 } })
+  await m.expect('branch', 'working')
+  await m.reconnect()
+  await m.expect('branch', 'working')
+  assert.equal(m.row('branch').instances[0].role, 'fork')
+  assert.equal(root().forked_from, 'dsh:branch')
+  assert.equal(m.row('main').aggregated_state, 'finished')
+})
+
+test('DSH follows host read confirmations for the same session and turn without modifying DSH', async t => {
+  const events = new EventEmitter()
+  const status = {
+    async *follow(signal) {
+      for await (const [frame] of on(events, 'frame', { signal })) yield frame
+    },
+  }
+  const branch = agent('branch', 'running', { isSeeded: true })
+  const main = agent('main', 'running')
+  const m = await setup(t, [branch, main], [], status)
+  const finish = (a, turn) => m.turn(a, 'turn/end', { turn, reason: { kind: 'completed' } })
+  finish(branch, 4)
+  await m.expect('branch', 'finished')
+  const instance = () => m.row('branch').instances[0]
+  const original = instance().state_since
+  const record = { sessionId: 'branch', completedTurn: 4, readTurn: 4, failed: false, manualUnread: false }
+  const update = delta => events.emit('frame', { type: 'changed', state: { ...record, ...delta } })
+  finish(main, 4)
+  await m.expect('main', 'finished')
+  events.emit('frame', { type: 'baseline', items: [{ ...record, readTurn: 3 }] })
+  update({ manualUnread: true })
+  update({ failed: true })
+  update({})
+  await t.waitFor(() => assert.equal(instance().metadata.completion_read, true))
+  assert.equal(instance().state_since, original)
+  assert.equal(m.row('main').instances[0].metadata.completion_read, false)
+  await m.reconnect()
+  await m.expect('branch', 'finished')
+  assert.equal(instance().metadata.completion_read, true)
+  m.turn(branch, 'turn/start', { turn: 5 })
+  finish(branch, 5)
+  update({})
+  update({ completedTurn: 5, readTurn: 4 })
+  update({ completedTurn: 5, readTurn: 5, failed: true })
+  update({ completedTurn: 5, readTurn: 5, manualUnread: true })
+  update({ sessionId: 'main' })
+  await t.waitFor(() => assert.equal(m.row('main').instances[0].metadata.completion_read, true))
+  assert.equal(instance().metadata.completion_read, false)
+  update({ completedTurn: 5, readTurn: 5 })
+  await t.waitFor(() => assert.equal(instance().metadata.completion_read, true))
 })
 
 test('DSH keeps pending requests across gateway errors and isolates observation failures', async t => {

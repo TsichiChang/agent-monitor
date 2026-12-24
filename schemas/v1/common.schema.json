@@ -314,6 +314,10 @@
     "InstanceMetadata": {
       "type": "object",
       "properties": {
+        "completion_read": {
+          "type": "boolean",
+          "description": "Host confirmed that the current completed turn was read. Reset on each new turn."
+        },
         "cwd": {
           "type": "string",
           "minLength": 1,

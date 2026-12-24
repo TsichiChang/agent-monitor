@@ -32,6 +32,8 @@ node bin/agent-monitor.js serve
 
 Web 会话使用 `dsh:<session.id>`，Desktop 使用 `dsh-desktop:<session.id>`。即使两端目录和原生 ID 都相同，监控仍分别显示会话。只有 `header.origin` 为 `subagent` 时才按 `parentSession` 汇入父会话。
 
+普通分支独立上报。旧版会话头保留 `parentSession` 时，插件用同一客户端的 `forked_from` 标明直接来源。只有 `isSeeded` 标记时，插件上报 `role: "fork"`，不猜测来源。继承的记录以及分支创建时补写的结束标记不会产生完成提醒。
+
 | 服务端信号 | 监控状态 |
 | --- | --- |
 | 加载插件时已有的 Agent 或 `agent/created` | 运行中为 `working`，其余为 `idle` |
@@ -39,6 +41,7 @@ Web 会话使用 `dsh:<session.id>`，Desktop 使用 `dsh-desktop:<session.id>`�
 | 网关仍在等待 `approval/request` 或 `user-questions/request` | `waiting_input`，区分审批和提问 |
 | `turn/end` | 正常完成为 `finished`，取消为 `idle`，失败、策略拦截和超出输出上限为 `error`。忽略恢复或分叉产生的历史标记 |
 | `agent/error` | `error`，同一回合只报告一次 |
+| 可选的 `sessionStatus.follow` | 当前会话本轮成功完成且 DSH 确认已读时上报 `metadata.completion_read: true`。保留原完成时间，下一轮重置。不会调用 `mark` 修改 DSH。 |
 | `agent/disposed` 或卸载插件 | 结束实例。正常完成一个回合时实例仍在线 |
 
 插件每 250 毫秒从 `getPendingRemoteEvents()` 读取 Agent ID 和事件名。同一类型的最后一项消失才清除该类提醒。网关临时不可读时保留上次状态。两次采样之间就结束的请求可能不会显示，请在 DSH 中核对和处理请求。

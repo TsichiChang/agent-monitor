@@ -13,14 +13,25 @@ const requests = new Map([
 ])
 const now = () => new Date().toISOString()
 
+function topology(header, idOf, instanceId) {
+  const source = idOf(header?.parentSession)
+  const parent = source !== instanceId ? source : undefined
+  // A subagent can inherit history too. Only this relationship groups work.
+  if (header?.origin === 'subagent') {
+    return parent ? { parent_instance_id: parent, link_confidence: 'explicit' } : undefined
+  }
+  // Current forks omit parentSession. Older headers can identify the source.
+  if (parent) return { forked_from: parent, link_confidence: 'explicit' }
+  if (header?.isSeeded === true) return { role: 'fork' }
+}
+
 function track(agent, idOf) {
   const { id, header } = agent.session
   const instance_id = idOf(id)
   if (!instance_id) return
-  const parent = header?.origin === 'subagent' && idOf(header.parentSession)
   const identity = {
-    metadata: { cwd: text(header?.cwd) },
-    topology: parent ? { parent_instance_id: parent, link_confidence: 'explicit' } : undefined,
+    metadata: { cwd: text(header?.cwd), completion_read: false },
+    topology: topology(header, idOf, instance_id),
   }
   return {
     instance_id, identity, session: agent.session, occurred_at: now(), blockers: new Map(),
@@ -83,7 +94,7 @@ export function apply(ctx) {
     if (kind === 'completed') {
       row.state = 'finished'
       row.reason = 'turn_completed'
-      send(row, 'turn.ended', { turn_id: String(turn) })
+      send(row, 'turn.ended', { turn_id: String(turn), metadata: row.identity.metadata })
     } else if (kind === 'aborted') {
       row.state = 'idle'
       row.reason = 'user_interrupted'
@@ -99,15 +110,35 @@ export function apply(ctx) {
     if (event.type !== 'turn/start' && event.type !== 'turn/end') return
     const row = active.get(session.id)
     if (!row || row.session !== session) return
+    if (event.seq < session.firstLiveSeq) return
     const { turn, reason } = event.data
     if (event.type === 'turn/start') {
       row.turn = turn
       row.state = 'working'
       row.reason = 'running'
-      send(row, 'turn.started', { turn_id: String(turn) })
+      row.identity.metadata.completion_read = false
+      send(row, 'turn.started', { turn_id: String(turn), metadata: row.identity.metadata })
     } else if (reason.kind !== 'interrupted' && reason.kind !== 'forked') {
       // Recovery and fork markers close historical turns, not live work.
       settle(row, turn, reason.kind)
+    }
+  }
+
+  function confirmRead(record) {
+    const row = active.get(record.sessionId)
+    if (!row || row.state !== 'finished' || row.identity.metadata.completion_read) return
+    if (record.failed || record.manualUnread || !row.turn ||
+        record.completedTurn !== row.turn || record.readTurn !== row.turn) return
+    row.identity.metadata.completion_read = true
+    // Keep the original completion time and generation across acknowledgements.
+    channel.send(snapshot(row))
+  }
+
+  async function followReads(status, signal) {
+    for await (const frame of status.follow(signal)) {
+      if (signal.aborted) return
+      if (frame.type === 'baseline') frame.items.forEach(confirmRead)
+      if (frame.type === 'changed') confirmRead(frame.state)
     }
   }
 
@@ -170,6 +201,14 @@ export function apply(ctx) {
   ctx.on('agent/created', safely(({ agent }) => attach(agent)))
   ctx.on('agent/disposed', safely(({ agent }) => detach(agent)))
   ctx.on('session/event', safely(observe))
+  // Optional on older hosts. Observe the same stream as the client, never mark().
+  ctx.inject?.(['sessionStatus'], scope => {
+    scope.effect(() => {
+      const controller = new AbortController()
+      void followReads(scope.sessionStatus, controller.signal).catch(() => {})
+      return () => controller.abort()
+    }, 'agent-monitor: DSH read confirmations')
+  })
   ctx.on('agent/error', safely(({ agent, turn }) => {
     const row = active.get(agent.id)
     if (row?.session === agent.session) settle(row, turn, 'error')
