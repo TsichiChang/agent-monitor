@@ -27,6 +27,36 @@ export function fingerprint(pid, shared = false) {
   if (time != null) return { pid, started_at: new Date(time).toISOString(), shared }
 }
 
+const TRANSIENT_HOOK_SHELL_RE = /^(?:\/usr\/bin\/env\s+(?:-\S+\s+)*)?(?:\/(?:[\w.-]+\/)*)?(?:sh|zsh|bash|dash|fish|ksh|tcsh|csh)\s+(?:(?:--login|--interactive|-l|-i)\s+)*-[a-zA-Z]*c[a-zA-Z]*\b/
+const CALLER_PS_RE = /^(\d+)\s+(\S+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d\d:\d\d:\d\d\s+\d{4})\s+([\s\S]+)$/
+
+export function callerFingerprint(ppid = process.ppid, shared = true) {
+  if (!Number.isSafeInteger(ppid) || ppid <= 1 || ppid > 0x7fffffff) return undefined
+  let targetPid = ppid
+  try {
+    const info = execFileSync('ps', ['-p', String(ppid), '-o', 'ppid=,stat=,lstart=,args='], {
+      env: { PATH: '/bin:/usr/bin', LC_ALL: 'C', TZ: 'UTC' },
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 400,
+    }).trim()
+    const match = CALLER_PS_RE.exec(info)
+    if (match) {
+      const grandParent = Number.parseInt(match[1], 10)
+      if (grandParent > 1 && TRANSIENT_HOOK_SHELL_RE.test(match[4])) {
+        targetPid = grandParent
+      } else {
+        if (match[2].startsWith('Z')) return undefined
+        const time = Date.parse(match[3] + ' UTC')
+        if (Number.isFinite(time)) {
+          return { pid: ppid, started_at: new Date(time).toISOString(), shared }
+        }
+      }
+    }
+  } catch {
+    // Fall back to direct ppid if command args inspection is unavailable.
+  }
+  return fingerprint(targetPid, shared)
+}
+
 export function probeProcess({ pid, started_at }) {
   const time = startTime(pid)
   if (time === undefined) return undefined

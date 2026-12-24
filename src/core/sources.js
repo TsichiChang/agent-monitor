@@ -35,43 +35,31 @@ function takesPrecedenceOver(previous, next, isRestoringFromStale) {
   return next.phase >= previous.phase
 }
 
-export function inOrder(node, frame, { stream, replay }) {
-  const { adapter_id, type, seq, source_kind, occurred_at, payload } = frame
-  const next = {
-    adapter_id,
-    stream,
-    time: Date.parse(occurred_at),
-    tier: SOURCE_AUTHORITY[source_kind],
-    phase: EVENT_PHASES[type] ?? 3,
-    turn: payload.turn_id,
-  }
-
-  const previous = node.order
-  if (previous) {
-    const isSameStream = previous.adapter_id === adapter_id && previous.stream === stream
-    const isRestoringFromStale = type === 'state.snapshot' && node.view.primary_state === 'stale'
-
-    // A sequence orders live events. Replayed snapshots retain their native time.
-    if ((replay || isRestoringFromStale) && next.time < previous.time) return false
-    if (isSameStream && next.time < previous.time && (type === 'state.snapshot' || !seq)) return false
-    if (!isSameStream && !takesPrecedenceOver(previous, next, isRestoringFromStale)) return false
-    next.time = Math.max(previous.time, next.time)
-  }
-
-  node.order = next
-  return true
-}
-
 export class Sources {
   #adapters = new Map()
   #connections = new Map()
   #batches = new Map()
+  #records = new WeakMap()
+  #receipts = new WeakMap()
   #instances
   #leaseMs
 
-  constructor(instances, { leaseMs = 30_000 }) {
+  constructor(instances, { leaseMs = 30_000 } = {}) {
     this.#instances = instances
     this.#leaseMs = leaseMs
+  }
+
+  #record(instance) {
+    let record = this.#records.get(instance)
+    if (!record) {
+      record = {
+        bindings: new Map(),
+        order: undefined,
+        declaration: undefined,
+      }
+      this.#records.set(instance, record)
+    }
+    return record
   }
 
   receive(frame, connectionId, now) {
@@ -101,6 +89,7 @@ export class Sources {
         adapter_id,
         epoch: adapter.epoch,
         defaults: [...(payload.default_blind_spots ?? [])],
+        expires: -Infinity,
       }
     }
 
@@ -119,40 +108,150 @@ export class Sources {
     const partialPoll = frame.source_kind === 'poller' && scope === 'partial'
     const expires = now + this.#leaseMs
     if (connection && !partialPoll) connection.expires = expires
-    const replay = type === 'state.snapshot' && (payload.sync_id || batch?.adapter_id === adapter_id)
+    const replay = Boolean(type === 'state.snapshot' && (payload.sync_id || batch?.adapter_id === adapter_id))
     // A persistent stream spans reconnects. A Hook's ordered batch ends with its socket.
-    return { connection, batch, replay, stream: connection?.epoch ?? connectionId, rowExpiry: partialPoll ? expires : undefined }
+    const receipt = Object.freeze({})
+    this.#receipts.set(receipt, {
+      connection,
+      batch,
+      replay,
+      stream: connection?.epoch ?? connectionId,
+      rowExpiry: partialPoll ? expires : undefined,
+    })
+    return receipt
   }
 
-  observe(node, { adapter_id, payload }, { connection, batch, replay, rowExpiry }, accepted) {
+  acceptOrder(instance, frame, receipt, { isStale = false } = {}) {
+    const { stream, replay } = this.#receipts.get(receipt)
+    const { adapter_id, type, seq, source_kind, occurred_at, payload } = frame
+    const next = {
+      adapter_id,
+      stream,
+      time: Date.parse(occurred_at),
+      tier: SOURCE_AUTHORITY[source_kind],
+      phase: EVENT_PHASES[type] ?? 3,
+      turn: payload.turn_id,
+    }
+
+    const record = this.#record(instance)
+    const previous = record.order
+    if (previous) {
+      const isSameStream = previous.adapter_id === adapter_id && previous.stream === stream
+      const isRestoringFromStale = type === 'state.snapshot' && isStale
+
+      // A sequence orders live events. Replayed snapshots retain their native time.
+      if ((replay || isRestoringFromStale) && next.time < previous.time) return false
+      if (isSameStream && next.time < previous.time && (type === 'state.snapshot' || !seq)) return false
+      if (!isSameStream && !takesPrecedenceOver(previous, next, isRestoringFromStale)) return false
+      next.time = Math.max(previous.time, next.time)
+    }
+
+    record.order = next
+    return true
+  }
+
+  orderTime(instance) {
+    return this.#records.get(instance)?.order?.time
+  }
+
+  observe(instance, { adapter_id, payload }, receipt, accepted) {
+    const { connection, batch, replay, rowExpiry } = this.#receipts.get(receipt)
+    const record = this.#record(instance)
+
     // A coarse replay can restore the lease while the reducer keeps a more precise state.
     if (connection) {
       if (rowExpiry !== undefined) {
         connection.rowExpiries ??= new WeakMap()
-        connection.rowExpiries.set(node, rowExpiry)
+        connection.rowExpiries.set(instance, rowExpiry)
       }
-      node.sources.set(adapter_id, connection)
-      node.graceUntil = undefined
+      record.bindings.set(adapter_id, connection)
     }
 
     if (accepted && !replay) {
-      for (const openBatch of this.#batches.values()) openBatch.candidates.delete(node)
+      for (const openBatch of this.#batches.values()) openBatch.candidates.delete(instance)
     }
 
     const belongsToBatch = replay &&
       batch?.adapter_id === adapter_id &&
       (!payload.sync_id || payload.sync_id === batch.sync_id)
     if (belongsToBatch) {
-      batch.candidates.delete(node)
-      batch.snapshots.push(node)
+      batch.candidates.delete(instance)
+      batch.snapshots.push(instance)
     }
+
+    return Boolean(connection)
+  }
+
+  bindAdapter(instance, adapterId) {
+    const { bindings } = this.#record(instance)
+    if (!bindings.has(adapterId)) bindings.set(adapterId, undefined)
+  }
+
+  declareBlindSpots(instance, adapterId, spots) {
+    const record = this.#records.get(instance)
+    if (record?.order?.adapter_id !== adapterId) return false
+    record.declaration = { adapter_id: adapterId, spots: [...spots] }
+    return true
+  }
+
+  blindSpotsFor(instance, adapterId) {
+    const record = this.#records.get(instance)
+    if (!record) return []
+    const defaults = record.bindings.get(adapterId)?.defaults ?? []
+    const declared = record.declaration?.adapter_id === adapterId ? record.declaration.spots : []
+    return [...defaults, ...declared]
+  }
+
+  hasActiveLease(instance) {
+    const record = this.#records.get(instance)
+    return Boolean(record && record.bindings.values().some(Boolean))
+  }
+
+  // Expired sources keep their adapter IDs for the next full sync.
+  expireLeases(instance, now) {
+    const record = this.#records.get(instance)
+    if (!record) return
+
+    let latestExpiry
+    for (const [adapterId, connection] of record.bindings) {
+      if (!connection || connection.expires > now) continue
+      const rowExpiry = connection.rowExpiries?.get(instance) ?? -Infinity
+      const expires = Math.max(connection.expires, rowExpiry)
+      if (expires > now) continue
+      connection.rowExpiries?.delete(instance)
+      record.bindings.set(adapterId, undefined)
+      if (latestExpiry === undefined || expires > latestExpiry) latestExpiry = expires
+    }
+    return latestExpiry
+  }
+
+  clearLeases(instance) {
+    const record = this.#records.get(instance)
+    if (!record) return
+    for (const connection of record.bindings.values()) {
+      connection?.rowExpiries?.delete(instance)
+    }
+    record.bindings.clear()
+  }
+
+  heartbeatTargets(connectionId, adapterId) {
+    const connection = this.#connections.get(connectionId)
+    if (!connection || connection.adapter_id !== adapterId) return []
+
+    const targets = []
+    for (const instance of this.#instances.values()) {
+      if (this.#records.get(instance)?.bindings.get(adapterId) === connection) {
+        targets.push(instance)
+      }
+    }
+    return targets
   }
 
   beginSync({ adapter_id, payload }, connectionId) {
     // Capture membership at receipt. Live arrivals during a scan are never missing.
     const candidates = new Set()
-    for (const node of this.#instances.values()) {
-      if (node.sources.has(adapter_id)) candidates.add(node)
+    for (const instance of this.#instances.values()) {
+      if (this.#records.get(instance)?.bindings.has(adapter_id)) candidates.add(instance)
     }
     this.#batches.set(connectionId, { ...payload, adapter_id, candidates, snapshots: [] })
   }
@@ -166,20 +265,32 @@ export class Sources {
       payload.scope === 'full' &&
       batch.reason === payload.reason &&
       (payload.snapshot_count === undefined || batch.snapshots.length === payload.snapshot_count)
-    return { snapshots: batch.snapshots, missing: isCompleteFullSync ? batch.candidates : [] }
+    if (!isCompleteFullSync) return { snapshots: batch.snapshots, missing: [] }
+
+    const missing = [...batch.candidates]
+    for (const instance of missing) {
+      const bindings = this.#records.get(instance)?.bindings
+      bindings?.get(adapter_id)?.rowExpiries?.delete(instance)
+      bindings?.delete(adapter_id)
+    }
+    return { snapshots: batch.snapshots, missing }
   }
 
-  *disconnect(connectionId) {
+  disconnect(connectionId) {
     this.#batches.delete(connectionId)
     const connection = this.#connections.get(connectionId)
-    if (!connection) return
+    if (!connection) return []
     this.#connections.delete(connectionId)
 
-    for (const node of this.#instances.values()) {
-      if (node.sources.get(connection.adapter_id) !== connection) continue
+    const affected = []
+    for (const instance of this.#instances.values()) {
+      const bindings = this.#records.get(instance)?.bindings
+      if (bindings?.get(connection.adapter_id) !== connection) continue
       // Preserve the Adapter binding for full reconciliation after reconnect.
-      node.sources.set(connection.adapter_id, undefined)
-      yield node
+      connection.rowExpiries?.delete(instance)
+      bindings.set(connection.adapter_id, undefined)
+      affected.push(instance)
     }
+    return affected
   }
 }

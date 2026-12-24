@@ -636,3 +636,32 @@ test('Optional malformed host metadata cannot suppress valid lifecycle observati
   assert.equal(start.payload.topology, undefined)
   assert.equal(snapshots()[0].payload.reason, 'initialized')
 })
+
+test('Whitespace-only strings are rejected consistently across pi identifiers, metadata, prompts and crash logs', () => {
+  assert.equal(createPiObserver({ ...session, sessionId: '   \t\n ' }), undefined)
+  const { send, snapshots } = harness({
+    mode: 'rpc',
+    sourceKind: 'daemon',
+    cwd: '   ',
+    title: '\t ',
+    model: { id: '  ' },
+    topology: { link_confidence: 'explicit', parent_instance_id: '   ', group_id: '\n' },
+  })
+  const [start] = send('session_start', { reason: 'startup' })
+  assert.deepEqual(start.payload.metadata, {})
+  assert.equal(start.payload.topology, undefined)
+  send('agent_start')
+  assert.deepEqual(send('tool_execution_start', { toolCallId: '   ', toolName: 'bash' }), [])
+  assert.deepEqual(send('human_prompt', { id: '  ', kind: 'user_question' }), [])
+  assert.deepEqual(send('extension_ui_request', { id: '\t', method: 'confirm', human: true }), [])
+  assert.deepEqual(send('background_tasks', { tasks: [{ id: '  ', finite: true, awaited: true }] }), [])
+  assert.deepEqual(send('topology', { link_confidence: 'explicit', parent_instance_id: '  ' }), [])
+  assert.deepEqual(send('crash_log', {
+    processGone: true,
+    sessionFile: '   ',
+    startedAt: '2026-12-12T10:00:00Z',
+    endedAt: '2026-12-12T10:10:00Z',
+    records: [{ sessionFile: '   ', timestamp: '2026-12-12T10:05:00Z', kind: 'fatal_error' }],
+  }), [])
+  assert.equal(snapshots()[0].payload.primary_state, 'working')
+})

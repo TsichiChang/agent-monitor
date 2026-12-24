@@ -310,7 +310,7 @@ const snapshot = {
 test('Persistent adapters bootstrap, send early updates and flush bye in one epoch', async t => {
   const { core, path } = await endpointFor(t)
   const adapter = createPersistent(pi, {
-    path, snapshots: () => [snapshot], defaultBlindSpots: ['transient_retry'],
+    path, syncBatch: () => ({ snapshots: [snapshot], scope: 'full' }), defaultBlindSpots: ['transient_retry'],
   })
   t.after(() => adapter.close())
   adapter.send({ type: 'turn.started', instance_id: snapshot.instance_id, payload: {} })
@@ -372,9 +372,9 @@ test('Disabled extensions stay inert even when handed an explicit endpoint', asy
   let scanned = false
   const adapter = createPersistent(pi, {
     path,
-    snapshots() {
+    syncBatch() {
       scanned = true
-      return []
+      return { snapshots: [], scope: 'full' }
     },
   })
   adapter.send(snapshot)
@@ -388,7 +388,7 @@ test('Disabled extensions stay inert even when handed an explicit endpoint', asy
 test('A reconnect keeps epoch and sequence, discards events and replays only the current cache', async t => {
   const { core, path, endpoint } = await endpointFor(t)
   let latest = snapshot
-  const adapter = createPersistent(pi, { path, snapshots: () => [latest] })
+  const adapter = createPersistent(pi, { path, syncBatch: () => ({ snapshots: [latest] }) })
   t.after(() => adapter.close())
   await t.waitFor(() => assert.equal(core.frames.length, 4))
   await endpoint.close()
@@ -417,9 +417,9 @@ test('A reconnect keeps epoch and sequence, discards events and replays only the
 
 test('A silent connection sends a schema-valid heartbeat for all its instances', async t => {
   const { core, path } = await endpointFor(t)
-  const adapter = createPersistent(pi, { path, heartbeatMs: 1000, snapshots: () => [
-    snapshot, { ...snapshot, instance_id: 'pi:second' },
-  ] })
+  const adapter = createPersistent(pi, { path, heartbeatMs: 1000, syncBatch: () => ({
+    snapshots: [snapshot, { ...snapshot, instance_id: 'pi:second' }],
+  }) })
   t.after(() => adapter.close())
   await t.waitFor(() => assert.ok(core.frames.some(f => f.value.type === 'adapter.heartbeat')), { timeout: 2500 })
   const beat = readFrames(core).find(f => f.type === 'adapter.heartbeat')
@@ -443,7 +443,7 @@ test('A persistent connection and its timers let the extension host exit natural
 
 test('An unavailable snapshot cache leaves the connection usable without reporting a full empty sync', async t => {
   const { core, path } = await endpointFor(t)
-  const adapter = createPersistent(pi, { path, snapshots() { throw new Error('scan interrupted') } })
+  const adapter = createPersistent(pi, { path, syncBatch() { throw new Error('scan interrupted') } })
   adapter.send(snapshot)
   await adapter.close()
   await t.waitFor(() => assert.equal(core.ended.length, 1))
@@ -462,7 +462,7 @@ function flood(adapter, count) {
 test('Backpressure favors current snapshots, resyncs after drain and reports drops on heartbeat', async t => {
   const { path, peers } = await stalledMonitor(t)
   let latest = snapshot
-  const adapter = createPersistent(pi, { path, snapshots: () => [latest], heartbeatMs: 1000 })
+  const adapter = createPersistent(pi, { path, syncBatch: () => ({ snapshots: [latest] }), heartbeatMs: 1000 })
   t.after(() => adapter.close())
   await t.waitFor(() => assert.equal(peers.length, 1))
   flood(adapter, 2000)
@@ -488,7 +488,7 @@ test('Backpressure favors current snapshots, resyncs after drain and reports dro
 
 test('A continuously blocked writer disconnects after two seconds and reconnects with a fresh batch', async t => {
   const { path, peers } = await stalledMonitor(t)
-  const adapter = createPersistent(pi, { path, snapshots: () => [snapshot] })
+  const adapter = createPersistent(pi, { path, syncBatch: () => ({ snapshots: [snapshot] }) })
   t.after(() => adapter.close())
   await t.waitFor(() => assert.equal(peers.length, 1))
   const start = performance.now()
@@ -546,7 +546,7 @@ test('A large read-only scan crosses multiple drains without restarting or endin
   const states = Array.from({ length: 700 }, (_, index) => ({
     ...snapshot, instance_id: 'pi:' + index, payload: { ...snapshot.payload, activity_summary: 'a'.repeat(500) },
   }))
-  const adapter = createPersistent(pi, { path, snapshots: () => states })
+  const adapter = createPersistent(pi, { path, syncBatch: () => ({ snapshots: states }) })
   t.after(() => adapter.close())
   await adapter.close()
   await t.waitFor(() => assert.equal(core.ended.length, 1))
@@ -559,7 +559,7 @@ test('A large read-only scan crosses multiple drains without restarting or endin
 test('a reconnect cannot promote a partial cache into a full reconciliation', async t => {
   const { core, path, endpoint } = await endpointFor(t)
   let scope = 'full'
-  const adapter = createPersistent(pi, { path, snapshots: () => [snapshot], snapshotScope: () => scope })
+  const adapter = createPersistent(pi, { path, syncBatch: () => ({ snapshots: [snapshot], scope }) })
   t.after(() => adapter.close())
   await t.waitFor(() => assert.equal(core.frames.length, 4))
   assert.equal(readFrames(core)[1].payload.scope, 'full')
@@ -573,4 +573,22 @@ test('a reconnect cannot promote a partial cache into a full reconciliation', as
   assert.equal(start.payload.reason, 'reconnect')
   assert.equal(start.payload.scope, 'partial')
   assert.deepEqual(end.payload, { ...start.payload, snapshot_count: 1 })
+})
+
+test('a partial or unavailable syncBatch suppresses heartbeats until a full batch returns', async t => {
+  const { core, path } = await endpointFor(t)
+  let batch = { snapshots: [snapshot], scope: 'partial' }
+  const adapter = createPersistent(pi, { path, heartbeatMs: 1000, syncBatch: () => batch })
+  t.after(() => adapter.close())
+  await t.waitFor(() => assert.equal(core.frames.length, 4))
+  assert.equal(readFrames(core)[1].payload.scope, 'partial')
+  // Wait past one heartbeat interval while partial, then while undefined: zero heartbeats.
+  await new Promise(resolve => setTimeout(resolve, 1150))
+  batch = undefined
+  await new Promise(resolve => setTimeout(resolve, 1150))
+  assert.equal(core.frames.some(f => f.value.type === 'adapter.heartbeat'), false)
+  // Once the batch becomes full again, heartbeats resume.
+  batch = { snapshots: [snapshot], scope: 'full' }
+  await t.waitFor(() => assert.ok(core.frames.some(f => f.value.type === 'adapter.heartbeat')), { timeout: 2000 })
+  assert.ok(readFrames(core).some(f => f.type === 'adapter.heartbeat'))
 })

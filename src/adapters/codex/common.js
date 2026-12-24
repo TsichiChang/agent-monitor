@@ -1,4 +1,4 @@
-import { pickText, prefixed, text } from '../text.js'
+import { pickText, prefixed, text, utcTime } from '../shared.js'
 
 export { text }
 
@@ -13,7 +13,6 @@ const API_ERRORS = new Set([
   'responseTooManyFailedAttempts', 'internalServerError', 'unauthorized', 'badRequest',
 ])
 const RUNTIME_ERRORS = new Set(['sandboxError', 'threadRollbackFailed'])
-const MAX_ISO_MS = 253402300800000
 
 export function instance(id) {
   return prefixed('codex:', id)
@@ -61,9 +60,7 @@ export function threadDetails(thread) {
 }
 
 export function timestamp(time) {
-  if (typeof time !== 'number' && typeof time !== 'string') return
-  const ms = typeof time === 'number' ? time * 1000 : Date.parse(time)
-  if (Number.isFinite(ms) && ms >= 0 && ms < MAX_ISO_MS) return new Date(ms).toISOString()
+  return utcTime(time, { unit: 's' })
 }
 
 export function turnState(turn) {

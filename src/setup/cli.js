@@ -1,14 +1,13 @@
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
-import { HARNESSES, SCAN_HARNESSES, harnessDefinition, isDsh, parseHarnessList } from './constants.js'
 import { quoteShellArg } from './commands.js'
-import { findExecutable, resolveContext } from './detect.js'
-import { applyPlan, inspectAll, planSetup, planUninstall } from './plan.js'
+import { applyPlan, findExecutable, inspectAll, planSetup, planUninstall, resolveContext } from './engine.js'
+import { HARNESSES, SCAN_HARNESSES, getHarnessConfig, parseHarnessList } from './harnesses/index.js'
 
 const SUPPORTED_PLATFORMS = new Set(['darwin', 'linux'])
 
-export const SETUP_USAGE = [
+const SETUP_USAGE = [
   'agent-monitor setup [options]',
   '  --harness <list>           指定目标 Harness（' + HARNESSES.join(',') + '，可逗号分隔或多次传入）',
   '  --dry-run                  仅展示探测结果与待变更计划，不安装依赖也不写盘',
@@ -18,7 +17,7 @@ export const SETUP_USAGE = [
   '  --help, -h                 显示帮助信息',
 ].join('\n')
 
-export const UNINSTALL_USAGE = [
+const UNINSTALL_USAGE = [
   'agent-monitor uninstall [options]',
   '  --harness <list>           指定目标 Harness（' + HARNESSES.join(',') + '，可逗号分隔或多次传入）',
   '  --dry-run                  仅展示探测结果与待移除计划，不写盘也不删除文件',
@@ -26,7 +25,9 @@ export const UNINSTALL_USAGE = [
   '  --help, -h                 显示帮助信息',
 ].join('\n')
 
-function parseCommonArgs(argv, { allowRuntimeOptions, usage }) {
+const STATUS_USAGE = 'agent-monitor status [--harness <list>]'
+
+function parseCliArgs(argv, { allowExecutionOptions = false, allowRuntimeOptions = false, defaultAllHarnesses = false, usage }) {
   const harnessValues = []
   let help = false
   let dryRun = false
@@ -40,11 +41,11 @@ function parseCommonArgs(argv, { allowRuntimeOptions, usage }) {
       help = true
       continue
     }
-    if (arg === '--dry-run') {
+    if (allowExecutionOptions && arg === '--dry-run') {
       dryRun = true
       continue
     }
-    if (arg === '--yes' || arg === '-y') {
+    if (allowExecutionOptions && (arg === '--yes' || arg === '-y')) {
       yes = true
       continue
     }
@@ -85,21 +86,17 @@ function parseCommonArgs(argv, { allowRuntimeOptions, usage }) {
     throw new Error(`Unsupported --hook-runtime value "${runtime}". Expected "node" or "bun".`)
   }
 
-  const harnesses = harnessValues.length > 0 ? parseHarnessList(harnessValues) : null
+  const harnesses = harnessValues.length > 0
+    ? parseHarnessList(harnessValues)
+    : (defaultAllHarnesses ? [...HARNESSES] : null)
+
+  if (!allowExecutionOptions) return { help, harnesses }
   return allowRuntimeOptions
     ? { help, harnesses, dryRun, yes, runtime, sync }
     : { help, harnesses, dryRun, yes }
 }
 
-export function parseSetupArgs(argv = []) {
-  return parseCommonArgs(argv, { allowRuntimeOptions: true, usage: SETUP_USAGE })
-}
-
-export function parseUninstallArgs(argv = []) {
-  return parseCommonArgs(argv, { allowRuntimeOptions: false, usage: UNINSTALL_USAGE })
-}
-
-export function assertSupportedPlatform(platform) {
+function assertSupportedPlatform(platform) {
   if (!SUPPORTED_PLATFORMS.has(platform)) {
     throw new Error(
       `Unsupported platform "${platform}". agent-monitor setup/uninstall only supports macOS (darwin) and Linux (linux).`,
@@ -109,12 +106,38 @@ export function assertSupportedPlatform(platform) {
 
 function repoFixCommand(repo) {
   if (repo.status === 'missing_dependencies') {
-    return { command: 'npm', args: ['ci'], label: 'npm ci', reason: '缺少 node_modules' }
+    return {
+      command: 'npm',
+      args: ['ci'],
+      label: 'npm ci',
+      reason: '缺少 node_modules',
+      englishDetail: 'node_modules missing, run "npm ci"',
+    }
   }
   if (repo.status === 'missing_validators') {
-    return { command: 'npm', args: ['run', 'prepare'], label: 'npm run prepare', reason: '缺少 src/validators.cjs' }
+    return {
+      command: 'npm',
+      args: ['run', 'prepare'],
+      label: 'npm run prepare',
+      reason: '缺少 src/validators.cjs',
+      englishDetail: 'node_modules present, run "npm run prepare" to build src/validators.cjs',
+    }
   }
   return null
+}
+
+function formatRepoSummary(repo, { dryRun = false, english = false } = {}) {
+  const fix = repoFixCommand(repo)
+  if (english) {
+    if (repo.status === 'ready') return 'ready (node_modules and src/validators.cjs present)'
+    if (fix) return `${repo.status} (${fix.englishDetail})`
+    return repo.status
+  }
+  if (!fix) return 'ready (node_modules 与 src/validators.cjs 已就绪)'
+  if (dryRun) {
+    return `${repo.status}（${fix.reason}；实际执行时将在 ${repo.repoDir} 运行 \`${fix.label}\`）`
+  }
+  return `${repo.status}（${fix.reason}；需在 ${repo.repoDir} 运行 \`${fix.label}\`）`
 }
 
 function defaultRunRepoCommand({ command, args, cwd, env, stdout, stderr }) {
@@ -184,21 +207,12 @@ function defaultSelectionForUninstall(harnesses) {
     .map(item => item.harness)
 }
 
-function formatRepoSummary(repo, dryRun) {
-  const fix = repoFixCommand(repo)
-  if (!fix) return 'ready (node_modules 与 src/validators.cjs 已就绪)'
-  if (dryRun) {
-    return `${repo.status}（${fix.reason}；实际执行时将在 ${repo.repoDir} 运行 \`${fix.label}\`）`
-  }
-  return `${repo.status}（${fix.reason}；需在 ${repo.repoDir} 运行 \`${fix.label}\`）`
-}
-
 function formatDetectionTable(report, selectedSet, { operation, dryRun }) {
   const lines = [
     `仓库路径: ${report.repo.repoDir}`,
   ]
   if (operation === 'setup') {
-    lines.push(`依赖状态: ${formatRepoSummary(report.repo, dryRun)}`)
+    lines.push(`依赖状态: ${formatRepoSummary(report.repo, { dryRun })}`)
     const runtimeLabel = report.runtime === 'bun'
       ? `bun (${report.bunPath})`
       : `node (${report.nodePath})`
@@ -328,29 +342,7 @@ function formatSetupPostGuidance(plan, applied, context) {
   if (activePlans.length > 0) {
     lines.push('', '各端生效提醒:')
     for (const harnessPlan of activePlans) {
-      if (harnessPlan.harness === 'codex') {
-        lines.push('- codex:')
-        lines.push('  * 首次生效前需按 Codex 提示核对并信任 hooks.json。')
-        lines.push('  * 若已有 app-server 宿主通过 `mirror codex` 接入，避免同一线程重复报告回合结束。')
-      } else if (harnessPlan.harness === 'claude') {
-        lines.push('- claude:')
-        lines.push('  * 如遇 Interrupt 事件需 Claude Code >= 2.1.335。')
-        lines.push('  * 一次性 `claude -p` 如需观测完整回合可参考 `--sync`。')
-      } else if (harnessPlan.harness === 'agy') {
-        lines.push('- agy:')
-        for (const guidance of harnessPlan.manualGuidance) {
-          for (const line of guidance.split('\n')) {
-            lines.push(`  * ${line}`)
-          }
-        }
-        lines.push('  * 若已有 ACP 宿主使用 `mirror agy`，注意同一会话只选一处报回合起止。')
-      } else if (isDsh(harnessPlan.harness)) {
-        const client = harnessDefinition(harnessPlan.harness)
-        lines.push(`- ${client.shortLabel}  ${client.setupHint}`)
-      } else if (harnessPlan.harness === 'pi') {
-        lines.push('- pi:')
-        lines.push('  * 下次启动 `pi` 自动生效，无需单独运行 `watch`。')
-      }
+      lines.push(...getHarnessConfig(harnessPlan.harness).formatPostSetupGuidance(harnessPlan))
     }
 
     const cliPath = join(context.repoDir, 'bin', 'agent-monitor.js')
@@ -386,6 +378,39 @@ function formatUninstallSummary(applied) {
     lines.push(`备份目录: ${applied.backupDir}`)
   }
   lines.push('已保留用户原有配置及接入后新增的其他自定义配置。')
+
+  return `${lines.join('\n')}\n`
+}
+
+function formatStatusReport(report) {
+  const lines = [
+    `Repository: ${report.repo.repoDir}`,
+    `Dependencies: ${formatRepoSummary(report.repo, { english: true })}`,
+    `Runtime: node=${report.nodePath}${report.bunPath ? `, bun=${report.bunPath}` : ''}`,
+    '',
+    'Harnesses:',
+  ]
+
+  for (const item of report.harnesses) {
+    const configSummary = item.configDirs
+      .map(dir => `${dir.path} (${dir.exists ? 'exists' : 'missing'})`)
+      .join(', ')
+
+    lines.push(`- ${item.harness}: ${item.status}`)
+    if (item.usesCLI) lines.push(`  executable: ${item.executablePath ?? 'not found'}`)
+    lines.push(`  config: ${configSummary}`)
+
+    for (const file of item.files) {
+      const detail = file.reason ? ` (${file.reason})` : ''
+      lines.push(`  file [${file.role}]: ${file.path} -> ${file.status}${detail}`)
+    }
+
+    for (const guidance of item.manualGuidance) {
+      for (const line of guidance.split('\n')) {
+        lines.push(`  hint: ${line}`)
+      }
+    }
+  }
 
   return `${lines.join('\n')}\n`
 }
@@ -462,7 +487,11 @@ async function promptConfirm(promptSession, message, { defaultYes = false } = {}
 }
 
 async function runFlow(operation, argv = [], options = {}) {
-  const parsed = operation === 'setup' ? parseSetupArgs(argv) : parseUninstallArgs(argv)
+  const parsed = parseCliArgs(argv, {
+    allowExecutionOptions: true,
+    allowRuntimeOptions: operation === 'setup',
+    usage: operation === 'setup' ? SETUP_USAGE : UNINSTALL_USAGE,
+  })
   const stdin = options.stdin ?? process.stdin
   const stdout = options.stdout ?? process.stdout
   const stderr = options.stderr ?? process.stderr
@@ -642,9 +671,8 @@ async function runFlow(operation, argv = [], options = {}) {
         stderr,
       })
       repoCommandRan = fix.label
-      // A fresh checkout can list tools without dependencies, but existing
-      // DSH profiles need the YAML parser before we can safely plan changes.
-      if (plan.hasErrors && selectedHarnesses.some(isDsh)) {
+      // Some harnesses depend on newly installed repo packages to parse existing configs.
+      if (plan.hasErrors && selectedHarnesses.some(id => getHarnessConfig(id).replanAfterRepoFix)) {
         plan = await planSetup({ ...context, bunPath: report.bunPath, harnesses: selectedHarnesses, runtime, sync })
         blockingErrors = collectBlockingErrors(plan)
         stdout.write(formatPlanPreview(plan, { ...report.repo, status: 'ready' }, { dryRun: false }))
@@ -721,4 +749,23 @@ export async function runSetup(argv = [], options = {}) {
 
 export async function runUninstall(argv = [], options = {}) {
   return runFlow('uninstall', argv, options)
+}
+
+export async function runStatus(argv = [], options = {}) {
+  const parsed = parseCliArgs(argv, {
+    allowExecutionOptions: false,
+    allowRuntimeOptions: false,
+    defaultAllHarnesses: true,
+    usage: STATUS_USAGE,
+  })
+  const write = options.stdout ? text => options.stdout.write(text) : text => process.stdout.write(text)
+
+  if (parsed.help) {
+    write(`${STATUS_USAGE}\n`)
+    return { help: true }
+  }
+
+  const report = await inspectAll({ ...options, harnesses: parsed.harnesses })
+  write(formatStatusReport(report))
+  return report
 }

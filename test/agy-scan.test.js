@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { createAcpObserver, scan } from '../src/adapters/agy.js'
+import { createMirror, mirrorSourceKind, scan } from '../src/adapters/agy.js'
+import { createAcpObserver } from '../src/adapters/agy/acp.js'
 import { createChildIndex } from '../src/adapters/agy/scan.js'
 import { readFrame } from '../src/schema.js'
 import { encodeFrame } from '../src/wire.js'
@@ -22,7 +23,16 @@ cat "$HOME/list"
     'ID                                    SIZE    MODIFIED          STATUS  TITLE',
     ...rows.map(([id, state]) => id + '  8.0 KB  2026-12-12 20:00  ' + state + '    PRIVATE active'),
   ].join('\n'))
-  return { home, list, run: options => scan({ home, executable, ...options }) }
+  return {
+    home,
+    list,
+    run: async options => {
+      const result = await scan({ home, executable, ...options })
+      assert.equal(result.scope, 'full')
+      assert.ok(Array.isArray(result.snapshots))
+      return result.snapshots
+    },
+  }
 }
 
 test('Only a complete agy CLI listing can establish an empty scan', async t => {
@@ -160,10 +170,11 @@ test('Only changes during an observed ACP turn wake existing children and a clos
   assert.deepEqual(refresh(), [])
 })
 
-test('An unavailable ACP index leaves native prompt and cancellation events intact', t => {
+test('An unavailable ACP index leaves native prompt and cancellation events intact', async t => {
   const { home } = fixture(t)
   writeFileSync(join(home, 'conversation_summaries.db'), 'invalid')
-  const acp = createAcpObserver({ childIndex: createChildIndex(home) })
+  assert.equal(mirrorSourceKind, 'acp')
+  const acp = await createMirror({ childIndex: createChildIndex(home) })
   const start = acp.observe({ id: 1, method: 'session/prompt', params: { sessionId: 'root' } })
   assert.equal(start[0].type, 'turn.started')
   assert.deepEqual(acp.refresh(), [])

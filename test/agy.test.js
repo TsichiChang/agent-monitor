@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import * as agy from '../src/adapters/agy.js'
+import { createAcpObserver } from '../src/adapters/agy/acp.js'
 import { readFrame } from '../src/schema.js'
 import { encodeFrame } from '../src/wire.js'
 
@@ -39,6 +40,9 @@ test('SessionStart retains the full conversation ID, safe metadata and Hook blin
 })
 
 test('Hook responses keep permission decisions with the host and permit normal stops', () => {
+  assert.equal(agy.syncHook, true)
+  assert.equal(agy.mirrorSourceKind, 'acp')
+  assert.equal(typeof agy.createMirror, 'function')
   const result = hookEventName => agy.neutralResult({ hookEventName, decision: 'auto_approve' })
   assert.deepEqual(result('PreToolUse'), { decision: 'allow' })
   assert.deepEqual(result('Stop'), { decision: 'stop' })
@@ -146,7 +150,7 @@ test('The status line reports visible approval and then current activity without
 })
 
 function mirror(options) {
-  const observer = agy.createAcpObserver(options)
+  const observer = createAcpObserver(options)
   const observe = input => frames(observer.observe({ jsonrpc: '2.0', ...input }), 'acp')
   return {
     request: (id, method, params) => observe({ id, method, params }),

@@ -6,6 +6,10 @@ export function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+export function serializeJson(data) {
+  return `${JSON.stringify(data, null, 2)}\n`
+}
+
 export function formatBackupTimestamp(date) {
   const instant = date instanceof Date ? date : new Date(date)
   return instant.toISOString().replaceAll(':', '-').replaceAll('.', '-')

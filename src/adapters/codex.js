@@ -62,7 +62,12 @@ export function hook(input) {
   }
 }
 
-export { createDaemonObserver } from './codex/daemon.js'
+export const mirrorSourceKind = 'daemon'
+
+export async function createMirror(options = {}) {
+  const { createDaemonObserver } = await import('./codex/daemon.js')
+  return createDaemonObserver(options)
+}
 
 export async function scan(options) {
   const scanner = await import('./codex/scan.js')

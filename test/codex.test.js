@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import * as codex from '../src/adapters/codex.js'
+import { createDaemonObserver } from '../src/adapters/codex/daemon.js'
 import { encodeFrame } from '../src/wire.js'
 import { readFrame } from '../src/schema.js'
 
@@ -106,7 +107,9 @@ test('Stop and legacy completion expose only the redacted final excerpt when the
 })
 
 function mirror() {
-  const observer = codex.createDaemonObserver()
+  assert.equal(codex.mirrorSourceKind, 'daemon')
+  assert.equal(typeof codex.createMirror, 'function')
+  const observer = createDaemonObserver()
   const observe = input => frames(observer.observe(input), 'daemon')
   return {
     observe,
@@ -478,8 +481,8 @@ test('Only persistent visibility gaps belong on startup when the daemon supplies
   assert.deepEqual(snapshots()[0].payload.blind_spots.sort(), ['background_tasks', 'process_liveness'])
 })
 
-test('A partial host mirror keeps other sources’ blockers intact when some requests are missing', () => {
-  const observer = codex.createDaemonObserver({ complete: false })
+test('A partial host mirror keeps other sources’ blockers intact when some requests are missing', async () => {
+  const observer = await codex.createMirror({ complete: false })
   const rpc = (method, params, id) => frames(observer.observe({ method, params, id }), 'daemon')
   const status = { type: 'active', activeFlags: ['waitingOnUserInput'] }
   rpc('thread/status/changed', { threadId: 'x', status })

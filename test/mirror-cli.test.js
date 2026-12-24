@@ -70,6 +70,7 @@ test('Each host mirrors requests one way and reconciles only its own instances',
     const ids = new Set()
     for (const frames of streams) {
       assert.equal(frames[0].type, 'adapter.hello')
+      assert.equal(frames[0].source_kind, frames[0].harness === 'codex' ? 'daemon' : 'acp')
       ids.add(frames[0].adapter_id)
       assert.equal(frames.at(-1).type, 'adapter.bye')
       assert.doesNotMatch(JSON.stringify(frames), /PRIVATE/)

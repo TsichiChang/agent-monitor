@@ -1,5 +1,5 @@
 import { hash } from 'node:crypto'
-import { errorKind, instanceId, pickText, text } from './agy/common.js'
+import { pickText, prefixed, text } from './shared.js'
 
 const HOOK_GAPS = [
   'approval_state', 'user_question', 'subagent_topology', 'transient_retry',
@@ -11,6 +11,20 @@ const STATUS_LINE_GAPS = [
 ]
 const RUNTIME_LIMITS = new Set(['MAX_INVOCATIONS', 'MAX_FORCED_INVOCATIONS', 'MAX_TOKEN_BUDGET_EXCEEDED'])
 const ACTIVE_AGENT_STATES = new Set(['working', 'tool_use', 'thinking'])
+
+export function instanceId(id) {
+  return prefixed('agy:', id)
+}
+
+// Classify confirmed failures locally. Error text can contain command output.
+export function errorKind(message) {
+  if (!text(message)) return 'unknown'
+  if (/quota.{0,40}(exhausted|exceeded|depleted)|(?:exhausted|exceeded|out of).{0,40}quota/i.test(message)) {
+    return 'quota_exhausted'
+  }
+  if (/\b(api error|http [45]\d\d|rate limit|resource_exhausted)\b/i.test(message)) return 'api_error'
+  return 'unknown'
+}
 
 function stop({ terminationReason, error, fullyIdle }, emit) {
   if (!text(terminationReason)) return []
@@ -114,7 +128,23 @@ export function statusLine(input) {
   }]
 }
 
-export { createAcpObserver } from './agy/acp.js'
+export const syncHook = true
+export const mirrorSourceKind = 'acp'
+
+export async function createMirror(options = {}) {
+  const { createAcpObserver } = await import('./agy/acp.js')
+  let { childIndex } = options
+  if (childIndex === undefined && !options.scope) {
+    const { createChildIndex } = await import('./agy/scan.js')
+    childIndex = createChildIndex()
+  }
+  return createAcpObserver({ ...options, childIndex })
+}
+
+export async function readConversationSnapshots(root, ids, scannedAt = new Date().toISOString(), onIncomplete) {
+  const { readConversationSnapshots: read } = await import('./agy/scan.js')
+  return read(root, ids, scannedAt, onIncomplete)
+}
 
 export async function scan(options) {
   const { scanActive } = await import('./agy/scan.js')

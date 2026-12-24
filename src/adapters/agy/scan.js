@@ -2,9 +2,9 @@ import { execFile } from 'node:child_process'
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { errorKind, instanceId } from '../agy.js'
 import { openReadOnlyDatabase } from '../database.js'
-import { profileDirectory } from '../profile.js'
-import { errorKind, instanceId } from './common.js'
+import { profileDirectory, utcTime } from '../shared.js'
 
 const runCommand = promisify(execFile)
 const TAIL_BYTES = 64 * 1024
@@ -95,7 +95,7 @@ function readLatestTurnStep(root, row) {
 }
 
 function buildConversationSnapshot(root, row, fallbackTime) {
-  let modifiedMs = Date.parse(row.last_modified_time)
+  let occurredAt = utcTime(row.last_modified_time)
   const payload = {
     lifecycle: 'alive',
     confidence: 'inferred',
@@ -124,7 +124,7 @@ function buildConversationSnapshot(root, row, fallbackTime) {
     payload.reason = 'unknown'
 
     const step = readLatestTurnStep(root, row)
-    if (step && !Number.isFinite(modifiedMs)) modifiedMs = Date.parse(step.created_at)
+    if (step) occurredAt ??= utcTime(step.created_at)
     if (step?.type === 'ERROR_MESSAGE' && step.status === 'ERROR') {
       payload.primary_state = 'error'
       payload.reason = errorKind(step.error ?? step.content)
@@ -142,7 +142,7 @@ function buildConversationSnapshot(root, row, fallbackTime) {
   return {
     type: 'state.snapshot',
     instance_id: instanceId(row.conversation_id),
-    occurred_at: Number.isFinite(modifiedMs) ? new Date(modifiedMs).toISOString() : fallbackTime,
+    occurred_at: occurredAt ?? fallbackTime,
     payload,
   }
 }
@@ -256,7 +256,7 @@ export function readConversationSnapshots(root, ids, scannedAt, onIncomplete) {
 export async function scanActive({ home = profileDirectory('agy'), executable = 'agy', dataDirs, signal } = {}) {
   const scannedAt = new Date().toISOString()
   const activeIds = await listActiveConversationIds(home, executable, signal)
-  if (!activeIds.length) return []
+  if (!activeIds.length) return { snapshots: [], scope: 'full' }
 
   const roots = dataDirs ?? DEFAULT_DATA_DIRS.map(name => join(home, '.gemini', name))
   const found = new Map()
@@ -272,5 +272,5 @@ export async function scanActive({ home = profileDirectory('agy'), executable = 
   }
 
   if (found.size !== activeIds.length) throw new Error('Incomplete agy conversation index')
-  return activeIds.map(id => found.get(id))
+  return { snapshots: activeIds.map(id => found.get(id)), scope: 'full' }
 }

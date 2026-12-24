@@ -1,17 +1,13 @@
 import { randomUUID } from 'node:crypto'
-import { matchedCrash, relationship, scopedId, terminalState, text } from './host.js'
+import { scopedId, text, utcTime } from '../shared.js'
+import { matchedCrash, relationship, terminalState } from './host.js'
 import { Prompts } from './prompts.js'
 
 const PROGRESS_COALESCE_MS = 250
 const ASSISTANT_STOP_REASONS = new Set(['stop', 'error', 'aborted', 'length', 'toolUse', 'deferred'])
 const SHUTDOWN_REASONS = new Set(['new', 'fork', 'resume', 'quit'])
 const INFERRED_IDLE = { primary_state: 'idle', reason: 'unknown', confidence: 'inferred' }
-
-function utcTime(value) {
-  if (text(value)?.endsWith('Z') && Number.isFinite(Date.parse(value))) {
-    return new Date(value).toISOString()
-  }
-}
+const isoUtc = value => utcTime(value, { requireUtcSuffix: true })
 
 function extractAssistantText(message) {
   if (!Array.isArray(message?.content)) return
@@ -27,7 +23,7 @@ function collectBackgroundTasks(tasks) {
     if (task?.finite !== true || task.awaited !== true || task.agent === true) continue
     if (!text(task.id)) return
     const id = scopedId('', task.id)
-    awaited.set(id, { id, label: text(task.label), started_at: utcTime(task.startedAt) })
+    awaited.set(id, { id, label: text(task.label), started_at: isoUtc(task.startedAt) })
   }
   return { background_task_count: awaited.size, background_tasks: [...awaited.values()] }
 }
@@ -61,7 +57,7 @@ export function createPiObserver({
     harness: 'pi',
     source_kind: isDaemon ? 'daemon' : 'extension',
   }
-  const hostStartedAt = utcTime(host?.started_at)
+  const hostStartedAt = isoUtc(host?.started_at)
   const processInfo = host?.pid === pid && hostStartedAt
     ? { pid, started_at: hostStartedAt, shared: host.shared === true }
     : undefined
@@ -258,7 +254,7 @@ export function createPiObserver({
     if (!text(toolCallId) || childWaits.has(toolCallId)) return []
     childWaits.add(toolCallId)
     const ids = Array.isArray(childInstanceIds) ? childInstanceIds : []
-    const valid = ids.filter(id => text(id) && Buffer.byteLength(id) <= 256)
+    const valid = ids.filter(id => text(id, 256))
     const child_instance_ids = valid.length ? [...new Set(valid)] : undefined
     return [createEvent('subagent_wait.started', { child_instance_ids })]
   }
@@ -363,7 +359,7 @@ export function createPiObserver({
     } else if (canRestorePrevious) {
       const { primary_state, reason, confidence } = event.previous.payload
       restingState = { primary_state, reason, confidence }
-      lastOccurredAt = utcTime(event.previous.occurred_at) ?? lastOccurredAt
+      lastOccurredAt = isoUtc(event.previous.occurred_at) ?? lastOccurredAt
     } else {
       restingState = INFERRED_IDLE
     }

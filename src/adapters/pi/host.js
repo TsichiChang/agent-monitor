@@ -1,4 +1,4 @@
-import { hash } from 'node:crypto'
+import { text } from '../shared.js'
 
 const TOPOLOGY_FIELD_LIMITS = {
   parent_instance_id: 256, group_id: 128, forked_from: 256, member_name: 128, role: 64,
@@ -7,22 +7,13 @@ const TERMINAL_BLOCKER_KINDS = {
   permission: 'permission_approval', question: 'user_question', auth: 'auth_or_trust',
 }
 
-export function text(value) {
-  return typeof value === 'string' && value.length ? value : undefined
-}
-
-export function scopedId(prefix, id, limit = 128) {
-  if (Buffer.byteLength(prefix + id) <= limit) return prefix + id
-  return `${prefix}sha256:${hash('sha256', id)}`
-}
-
 // The host has already matched both ends of these relationships.
 export function relationship(input) {
   if (input?.link_confidence !== 'explicit' && input?.link_confidence !== 'heuristic') return
   const result = {}
   for (const [field, limit] of Object.entries(TOPOLOGY_FIELD_LIMITS)) {
     const value = input[field]
-    if (typeof value === 'string' && value && Buffer.byteLength(value) <= limit) result[field] = value
+    if (text(value, limit)) result[field] = value
     else if (value === null && (field === 'parent_instance_id' || field === 'group_id')) result[field] = null
   }
   if (input.participation === 'participant' || input.participation === 'auxiliary') {

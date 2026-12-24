@@ -3,7 +3,14 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { hook, scan } from '../src/adapters/claude.js'
+import { hook, scan as rawScan } from '../src/adapters/claude.js'
+
+async function scan(options) {
+  const result = await rawScan(options)
+  assert.equal(result.scope, 'full')
+  assert.ok(Array.isArray(result.snapshots))
+  return result.snapshots
+}
 import { encodeFrame } from '../src/wire.js'
 import { MonitorCore } from '../src/core.js'
 import { readFrame, validReadModel } from '../src/schema.js'

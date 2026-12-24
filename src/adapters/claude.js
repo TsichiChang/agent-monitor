@@ -1,8 +1,16 @@
 import { hash } from 'node:crypto'
-import { identifier, internalAgent, pickText, prefixed, text } from './claude/fields.js'
+import { pickText, prefixed, text } from './shared.js'
 
 const HOOK_BLIND_SPOTS = ['transient_retry', 'background_tasks', 'process_liveness']
 const ELICITATION_OUTCOMES = { accept: 'answered', decline: 'denied', cancel: 'dismissed' }
+
+export function identifier(value, limit = 128) {
+  return text(value, limit)
+}
+
+export function internalAgent(type) {
+  return typeof type === 'string' && /^(?:|prompt[-_]suggestions?|\/?btw|web-fetch)$/.test(type)
+}
 
 // Command hooks run in separate processes. Keep only a digest of tool arguments.
 function permissionId(input, call = input) {

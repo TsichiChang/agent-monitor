@@ -1,7 +1,7 @@
 // DSH Web and Desktop Cordis plugin. Subscribe only to notifications, never to
 // the approval or question waterfalls (where returning a value is a decision).
 import { createPersistent } from '../transport.js'
-import { prefixed, text } from './text.js'
+import { isMonitorDisabled, prefixed, text } from './shared.js'
 import catalog from '../harnesses.json' with { type: 'json' }
 
 export const name = 'agent-monitor-dsh'
@@ -55,7 +55,7 @@ function snapshot(row) {
 }
 
 export function apply(ctx) {
-  if (['1', 'true'].includes(process.env.AGENT_MONITOR_DISABLED)) return
+  if (isMonitorDisabled()) return
   // The two profiles may open the same stored session. Scope the entire
   // instance tree to its client while preserving existing Web IDs.
   const profile = ctx.profileContext?.name ?? 'web'
@@ -186,7 +186,7 @@ export function apply(ctx) {
   channel = createPersistent({
     harness, source_kind: 'extension', adapter_id: harness + '-' + process.pid,
   }, {
-    snapshots: () => Array.from(active.values(), snapshot),
+    syncBatch: () => ({ snapshots: Array.from(active.values(), snapshot), scope: 'full' }),
     defaultBlindSpots: ['background_tasks', 'transient_retry', 'process_liveness'],
   })
   ctx.effect(() => {

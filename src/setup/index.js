@@ -1,59 +1,20 @@
 export {
-  AGY_DIRECT_EVENTS,
-  AGY_HOOK_GROUP_KEY,
-  AGY_TOOL_EVENTS,
-  CLAUDE_EVENTS,
-  CODEX_EVENTS,
   HARNESSES,
-  SYNC_EVENTS,
-  parseHarnessList,
-} from './constants.js'
-export {
-  buildCommand,
-  buildPiExtensionContent,
-  isManagedCommand,
-  parseManagedPiExtension,
-  quoteJsSingleString,
-  quoteShellArg,
-  splitShellArgs,
-} from './commands.js'
-export {
-  checkRepoDependencies,
-  detectEnvironment,
-  detectHarness,
-  findExecutable,
-  harnessPaths,
-  resolveContext,
-} from './detect.js'
-export {
-  atomicWriteFile,
-  backupFile,
-  backupRelativePath,
-  formatBackupTimestamp,
-  isPlainObject,
-  readJsonObjectFile,
-  readTextFile,
-  resolveBackupDir,
-  safeDeleteFile,
-} from './fs.js'
+  HARNESS_ORDER,
+  SCAN_HARNESSES,
+  harnessMetadata,
+} from './harnesses/index.js'
 export {
   applyPlan,
   inspectAll,
-  inspectHarness,
   planSetup,
   planUninstall,
-} from './plan.js'
+} from './engine.js'
 export {
-  formatStatusReport,
-  parseStatusArgs,
-  runStatus,
-} from './status.js'
+  executeSetupRpc,
+} from './rpc.js'
 export {
-  SETUP_USAGE,
-  UNINSTALL_USAGE,
-  assertSupportedPlatform,
-  parseSetupArgs,
-  parseUninstallArgs,
   runSetup,
+  runStatus,
   runUninstall,
 } from './cli.js'

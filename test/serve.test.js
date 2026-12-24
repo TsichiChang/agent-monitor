@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { PassThrough } from 'node:stream'
 import { createInterface } from 'node:readline'
@@ -22,8 +22,13 @@ async function startMonitor(t, { harness, script } = {}) {
   const home = await mkdtemp('/tmp/agent-monitor-')
   const path = home + '/ingest.sock'
   if (script) {
-    const executable = harness === 'codex' ? 'python3' : harness
+    const executable = harness === 'codex' ? 'lsof' : harness
     await writeFile(home + '/' + executable, script, { mode: 0o700 })
+    if (harness === 'codex') {
+      const locksDir = home + '/.codex/thread-writer-locks'
+      await mkdir(locksDir, { recursive: true })
+      await writeFile(locksDir + '/pending.lock', '')
+    }
   }
   const args = harness
     ? ['--input-type=module', '-e', `
@@ -167,7 +172,7 @@ test('a blocked consumer receives only the latest snapshot on drain', { timeout:
   assert(!existsSync(path))
 })
 
-for (const harness of ['claude', 'codex', 'agy']) {
+for (const harness of ['claude', 'agy', ...(process.platform === 'darwin' ? ['codex'] : [])]) {
   test(`parent EOF cancels an in-flight ${harness} scan`, { timeout: 5000 }, async t => {
     const script = '#!/bin/sh\necho $$ > "$HOME/pid"\nexec /bin/sleep 6\n'
     const monitor = await startMonitor(t, { harness, script })
@@ -233,11 +238,15 @@ test('two host profiles for one harness reconcile their own sessions independent
   const lines = createInterface({ input: output })
   lines.on('line', line => { latest = JSON.parse(line).sessions })
   const present = new Set(['main', 'other'])
-  const scanners = [...present].map(id => ({
+  const scanners = [...present].map((id, index) => ({
     harness: 'agy', profile: home + '/' + id,
-    scan: async () => present.has(id) ? [{
-      type: 'state.snapshot', instance_id: 'agy:' + id, payload: { primary_state: 'working', lifecycle: 'alive' },
-    }] : [],
+    scan: async () => {
+      const snapshots = present.has(id) ? [{
+        type: 'state.snapshot', instance_id: 'agy:' + id, payload: { primary_state: 'working', lifecycle: 'alive' },
+      }] : []
+      // Exercise both the canonical { snapshots, scope } contract and legacy array custom scanners.
+      return index === 0 ? { snapshots, scope: 'full' } : snapshots
+    },
   }))
   const serving = serve({ path: home + '/in.sock', parentInput, output, scanners, scanIntervalMs: 40 })
   t.after(async () => {

@@ -1,6 +1,7 @@
 import { fingerprint } from '../process.js'
 import { createPersistent } from '../transport.js'
 import { createPiObserver } from './pi/observer.js'
+import { isMonitorDisabled } from './shared.js'
 
 export { createPiObserver }
 
@@ -27,7 +28,7 @@ export function observePiSession(sessionId, event) {
 }
 
 export default function piExtension(pi) {
-  if (['1', 'true'].includes(process.env.AGENT_MONITOR_DISABLED)) return
+  if (isMonitorDisabled()) return
   const active = globalThis[sessions] ??= new Map()
   let observer
   let connection
@@ -59,7 +60,7 @@ export default function piExtension(pi) {
     // An existing session joins through the sync itself.
     let includeSnapshot = opening.type === 'state.snapshot'
     connection = createPersistent(observer.source, {
-      snapshots: () => includeSnapshot ? observer.snapshots() : [],
+      syncBatch: () => ({ snapshots: includeSnapshot ? observer.snapshots() : [], scope: 'full' }),
       defaultBlindSpots: observer.defaultBlindSpots,
     })
     if (!includeSnapshot) connection.send(opening)

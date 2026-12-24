@@ -1,17 +1,28 @@
 import { hash, randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
-import { profileDirectory } from './adapters/profile.js'
+import { profileDirectory } from './adapters/shared.js'
 import { createPersistent, sendOnce } from './transport.js'
 
 const SCAN_TIMEOUT_MS = 200
 const WATCH_INTERVAL_MS = 5000
 const MIRROR_REFRESH_MS = 1000
 
-async function scan(adapter, signal) {
+export async function scan(adapter, { signal, previousSnapshots } = {}) {
   const started = new Date().toISOString()
-  let scope = 'full'
-  const rows = await adapter.scan({ signal, onIncomplete: () => { scope = 'partial' } })
+  let incomplete = false
+  const result = await adapter.scan({
+    signal,
+    previousSnapshots,
+    onIncomplete: () => { incomplete = true },
+  })
+  const rows = Array.isArray(result) ? result : result?.snapshots
+  if (!Array.isArray(rows)) throw new Error('Invalid scanner result')
+  const explicitScope = Array.isArray(result) ? undefined : result?.scope
+  if (explicitScope !== undefined && explicitScope !== 'full' && explicitScope !== 'partial') {
+    throw new Error(`Invalid scan scope: ${explicitScope}`)
+  }
+  const scope = explicitScope === 'partial' || incomplete ? 'partial' : 'full'
   const snapshots = rows.map(message => ({ ...message, occurred_at: message.occurred_at ?? started }))
   return { snapshots, scope }
 }
@@ -24,8 +35,8 @@ function pollerSource(harness, command, directory = profileDirectory(harness)) {
 // Embedded watchers can start before a Harness is installed. An explicit CLI
 // watch still reports an initial scan failure to its caller.
 export async function watch(harness, {
-  signal, path, intervalMs = WATCH_INTERVAL_MS, retryInitialScan = false, scanner,
-}) {
+  signal, path, intervalMs = WATCH_INTERVAL_MS, retryInitialScan = false, scanner, heartbeatMs,
+} = {}) {
   const adapter = scanner ?? await import(`./adapters/${harness}.js`)
   const source = pollerSource(harness, 'watch', scanner?.profile)
   let current
@@ -34,58 +45,76 @@ export async function watch(harness, {
   async function refresh() {
     let next
     try {
-      next = await scan(adapter, signal)
+      next = await scan(adapter, { signal, previousSnapshots: current?.snapshots })
     } catch (error) {
-      if (signal.aborted) return
+      if (signal?.aborted) return
       if (!connection && !retryInitialScan) throw error
-      // Never reconcile an incomplete scan as empty. Stop heartbeats and
-      // report a known unreadable turn once until a full scan succeeds.
-      const previous = current?.snapshots.find(message => message.instance_id === error?.unreadableTurn)
+      // Never reconcile an unreadable scan as empty. Clear the cache so
+      // heartbeats stop and leases expire until a scan succeeds again.
       current = undefined
-      if (!previous) return
-      const blind_spots = [...new Set([...(previous.payload.blind_spots ?? []), 'turn_boundary'])]
-      const payload = { ...previous.payload, confidence: 'inferred', blind_spots }
-      return connection.sync([{ ...previous, payload }], 'partial')
+      return
     }
-    if (signal.aborted) return
+    if (signal?.aborted) return
     current = next
     if (connection) return connection.sync()
     connection = createPersistent(source, {
       path,
-      snapshots: () => current?.snapshots,
-      snapshotScope: () => current?.scope,
-      canHeartbeat: () => current?.scope === 'full',
+      heartbeatMs,
+      syncBatch: () => current,
     })
   }
 
   try {
-    while (!signal.aborted) {
+    while (!signal?.aborted) {
       await refresh()
-      await delay(intervalMs, undefined, { signal })
+      await delay(intervalMs, undefined, signal ? { signal } : undefined)
     }
   } catch (error) {
-    if (!signal.aborted) throw error
+    if (!signal?.aborted) throw error
   } finally {
     await connection?.close()
   }
 }
 
-async function createMirrorObserver(adapter, harness, onCoverageLost) {
-  if (harness === 'agy') {
-    const { createChildIndex } = await import('./adapters/agy/scan.js')
-    return adapter.createAcpObserver({ onCoverageLost, childIndex: createChildIndex() })
+export async function mirror(harness, {
+  signal,
+  path,
+  adapter,
+  input: inputStream = process.stdin,
+  refreshMs = MIRROR_REFRESH_MS,
+  heartbeatMs,
+} = {}) {
+  adapter ??= await import(`./adapters/${harness}.js`)
+  if (typeof adapter.createMirror !== 'function' || !adapter.mirrorSourceKind) {
+    throw new Error(`Mirror is not supported for harness: ${harness}`)
   }
-  return adapter.createDaemonObserver({ onCoverageLost })
-}
+  if (signal?.aborted) return
 
-async function mirror(adapter, source, signal) {
+  // A full replay covers only this host stream, even with several mirrors running.
+  const source = {
+    harness,
+    adapter_id: `${harness}-mirror-${process.pid}`,
+    source_kind: adapter.mirrorSourceKind,
+  }
   let coverageLost = false
-  const observer = await createMirrorObserver(adapter, source.harness, () => { coverageLost = true })
-  const connection = createPersistent(source, { snapshots: observer.snapshots })
+  const observer = await adapter.createMirror({ onCoverageLost: () => { coverageLost = true } })
+  if (signal?.aborted) return
+
+  const connection = createPersistent(source, {
+    path,
+    heartbeatMs,
+    syncBatch: () => ({ snapshots: observer.snapshots(), scope: 'full' }),
+  })
+  function flushCoverageLoss() {
+    if (!coverageLost) return
+    coverageLost = false
+    connection.sync()
+  }
   const timer = observer.refresh && setInterval(() => {
     for (const message of observer.refresh()) connection.send(message)
-  }, MIRROR_REFRESH_MS)
-  const input = createInterface({ input: process.stdin, crlfDelay: Infinity, signal })
+    flushCoverageLoss()
+  }, refreshMs)
+  const input = createInterface({ input: inputStream, crlfDelay: Infinity, signal })
   try {
     for await (const line of input) {
       let event
@@ -96,13 +125,13 @@ async function mirror(adapter, source, signal) {
       }
       for (const message of observer.observe(event)) connection.send(message)
       // Re-sync after sending any events produced by the same line.
-      if (coverageLost) {
-        coverageLost = false
-        connection.sync()
-      }
+      flushCoverageLoss()
     }
+  } catch (error) {
+    if (error.name !== 'AbortError') throw error
   } finally {
     clearInterval(timer)
+    input.close()
     await connection.close()
   }
 }
@@ -127,14 +156,7 @@ export async function observe(command, harness) {
   process.once('SIGTERM', stop)
   try {
     if (command === 'mirror') {
-      // A full replay covers only this host stream, even with several mirrors running.
-      const adapter = await import(`./adapters/${harness}.js`)
-      const source = {
-        harness,
-        adapter_id: `${harness}-mirror-${process.pid}`,
-        source_kind: harness === 'codex' ? 'daemon' : 'acp',
-      }
-      await mirror(adapter, source, controller.signal)
+      await mirror(harness, { signal: controller.signal })
     } else {
       await watch(harness, { signal: controller.signal })
     }

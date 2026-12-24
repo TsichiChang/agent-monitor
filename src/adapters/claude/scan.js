@@ -3,8 +3,8 @@ import { open, readdir, readFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import { fingerprint as identifyProcess } from '../../process.js'
-import { profileDirectory } from '../profile.js'
-import { identifier, internalAgent, pickText, prefixed, text } from './fields.js'
+import { identifier, internalAgent } from '../claude.js'
+import { pickText, prefixed, profileDirectory, text, utcTime } from '../shared.js'
 
 const runCommand = promisify(execFile)
 const VALID_STATUSES = new Set(['busy', 'idle', 'waiting'])
@@ -32,13 +32,6 @@ function isValidAgentRow(row) {
   if (row.status != null && !VALID_STATUSES.has(row.status)) return false
   if (row.kind === 'interactive') return Boolean(row.status)
   return row.kind === 'background' && VALID_BG_STATES.has(row.state)
-}
-
-function parseTimestamp(value) {
-  if (typeof value === 'number' || text(value)) {
-    const iso = new Date(value).toJSON()
-    if (iso?.length === 24) return iso
-  }
 }
 
 async function readOptionalJson(path) {
@@ -126,7 +119,7 @@ function collectPendingAgentCalls(records, since, agentId) {
     if (agentId && record.agentId !== agentId) continue
     if (!Array.isArray(record.message?.content)) continue
 
-    const at = parseTimestamp(record.timestamp) ?? since
+    const at = utcTime(record.timestamp) ?? since
     if (at < since) continue
 
     for (const block of record.message.content) {
@@ -143,7 +136,7 @@ function collectPendingAgentCalls(records, since, agentId) {
 
 function findCurrentTurnAgentCalls(records, startedAt) {
   const turnStartIndex = records.findLastIndex(record => record.type === 'user' && record.turnOrigin && !record.toolUseResult)
-  const turnStartIso = parseTimestamp(records[turnStartIndex]?.timestamp)
+  const turnStartIso = utcTime(records[turnStartIndex]?.timestamp)
   if (!turnStartIso || Date.parse(turnStartIso) < startedAt) return new Map()
   return collectPendingAgentCalls(records.slice(turnStartIndex), turnStartIso)
 }
@@ -172,7 +165,7 @@ async function buildChildSnapshot(root, sessionId, folder, { id, meta }, started
   if (meta.finished) {
     const records = await readRecentTranscript(join(folder, `agent-${id}.jsonl`), sessionId)
     const finalReply = records.findLast(record => record.type === 'assistant' && record.agentId === id)
-    occurred_at = parseTimestamp(finalReply?.timestamp)
+    occurred_at = utcTime(finalReply?.timestamp)
     if (finalReply?.isApiErrorMessage !== true || !occurred_at || occurred_at < startedAt) return
     state = { primary_state: 'error', lifecycle: 'ended', reason: 'api_error' }
   }
@@ -235,7 +228,7 @@ async function discoverActiveSubagents(parent, row, configDir) {
   if (activeDirectCount &&
       lastRecord?.subtype === 'turn_duration' &&
       lastRecord.pendingBackgroundAgentCount === activeDirectCount) {
-    parent.occurred_at = parseTimestamp(lastRecord.timestamp) ?? parent.occurred_at
+    parent.occurred_at = utcTime(lastRecord.timestamp) ?? parent.occurred_at
     parent.payload.primary_state = 'idle'
     parent.payload.reason = 'waiting_subagent'
     parent.payload.confidence = 'inferred'
@@ -292,7 +285,7 @@ export async function scan({
     const parent = {
       type: 'state.snapshot',
       instance_id: `claude:${row.sessionId}`,
-      occurred_at: parseTimestamp(row.statusUpdatedAt) ?? parseTimestamp(updatedAt) ?? parseTimestamp(startedAt),
+      occurred_at: utcTime(row.statusUpdatedAt) ?? utcTime(updatedAt) ?? utcTime(startedAt),
       payload: {
         lifecycle: activeSessions.has(row.sessionId) ? 'alive' : 'ended',
         confidence: 'authoritative',
@@ -307,5 +300,5 @@ export async function scan({
   }))
 
   previousScan = { configDir, active: activeSessions }
-  return groups.flat()
+  return { snapshots: groups.flat(), scope: 'full' }
 }

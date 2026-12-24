@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import * as codex from '../src/adapters/codex.js'
+import { parseLinuxProcLocks, parseLsofWriters } from '../src/adapters/codex/scan.js'
 import { readFrame } from '../src/schema.js'
 import { listen } from '../src/transport.js'
 import { encodeFrame } from '../src/wire.js'
@@ -31,14 +32,43 @@ function fixture(t) {
 
 // Exercise the OS boundary with real flock owners in an isolated CODEX_HOME.
 async function hold(t, locks, ...ids) {
-  const writer = spawn('python3', ['-I', '-S', '-c', `
+  const writer = process.platform === 'darwin'
+    ? spawn('/usr/bin/perl', ['-MFcntl=:flock', '-e', `
+my @handles;
+for my $name (@ARGV) {
+  my $file = "$name.lock";
+  if ($name eq 'shared') {
+    open(my $touch, '>>', $file) or die $!;
+    close($touch);
+    open(my $fh, '<', $file) or die $!;
+    flock($fh, LOCK_SH) or die $!;
+    push @handles, $fh;
+  } else {
+    open(my $fh, '+>', $file) or die $!;
+    if ($name ne 'opened') {
+      flock($fh, LOCK_EX) or die $!;
+    }
+    push @handles, $fh;
+  }
+}
+$| = 1;
+print "ready\\n";
+local $/;
+<STDIN>;
+`, ...ids], { cwd: locks })
+    : spawn('python3', ['-I', '-S', '-c', `
 import fcntl, sys
 handles = []
 for name in sys.argv[1:]:
-  f = open(name + '.lock', 'w')
+  if name == 'shared':
+    open(name + '.lock', 'a').close()
+    f = open(name + '.lock', 'r')
+    fcntl.flock(f, fcntl.LOCK_SH)
+  else:
+    f = open(name + '.lock', 'w')
+    if name != 'opened':
+      fcntl.flock(f, fcntl.LOCK_EX)
   handles.append(f)
-  if name != 'opened':
-    fcntl.flock(f, fcntl.LOCK_SH if name == 'shared' else fcntl.LOCK_EX)
 print('ready', flush=True)
 sys.stdin.read()
 `, ...ids], { cwd: locks })
@@ -47,14 +77,17 @@ sys.stdin.read()
     writer.stdin.end()
     await closed
   }
+  release.pid = writer.pid
   t.after(release)
   await Promise.race([once(writer.stdout, 'data'), closed.then(([code]) => assert.fail('lock owner exited: ' + code))])
   return release
 }
 
-async function scan(home) {
-  const messages = await codex.scan({ home })
-  return messages.map((message, index) => {
+async function scanResult(home, options = {}) {
+  const result = await codex.scan({ home, ...options })
+  assert.ok(result && Array.isArray(result.snapshots))
+  assert.ok(result.scope === 'full' || result.scope === 'partial')
+  const snapshots = result.snapshots.map((message, index) => {
     assert.equal(message.type, 'state.snapshot')
     const data = encodeFrame({
       protocol_version: '1.0', harness: 'codex', adapter_id: 'codex-scan', source_kind: 'poller',
@@ -64,6 +97,13 @@ async function scan(home) {
     assert.ok(readFrame(JSON.parse(data)).frame)
     return message
   }).sort((a, b) => a.instance_id.localeCompare(b.instance_id))
+  return { snapshots, scope: result.scope }
+}
+
+async function scan(home) {
+  const { snapshots, scope } = await scanResult(home)
+  assert.equal(scope, 'full')
+  return snapshots
 }
 
 test('Missing lock or state data aborts a scan, while a successful empty scan leaves no files', async t => {
@@ -250,15 +290,31 @@ test('Only closed failed children from the live parent’s current turn rejoin t
   assert.deepEqual((await scan(home)).map(m => m.instance_id), ['codex:parent'])
 })
 
-test('A partial Rollout write fails the batch without disclosing the damaged record', async t => {
+test('A partial Rollout write fails cold scans cleanly and degrades a known live turn once', async t => {
   const { home, locks, state } = fixture(t)
   const path = join(home, 'live.jsonl')
   addThread(state, 'x', path, 'cli', 'legacy')
   await hold(t, locks, 'x')
   writeFileSync(path, rollout('x') + '{"type":"event_msg","payload":private_partial')
-  await assert.rejects(scan(home), error => !error.message.includes('private_partial'))
+  await assert.rejects(scan(home), error => !error.message.includes('private_partial') && !('unreadableTurn' in error))
   writeFileSync(path, rollout('x') + '{"typ')
-  await assert.rejects(scan(home))
+  await assert.rejects(scan(home), error => !('unreadableTurn' in error))
+
+  // Given a previously readable live snapshot, scan returns a structured degraded partial result once.
+  writeFileSync(path, rollout('x', { type: 'task_started', turn_id: 't1' }))
+  const initial = await scanResult(home)
+  assert.equal(initial.scope, 'full')
+  const [live] = initial.snapshots
+  writeFileSync(path, rollout('x', { type: 'task_started', turn_id: 't1' }) + '{"type":"event_msg"')
+  const degraded = await scanResult(home, { previousSnapshots: initial.snapshots })
+  assert.equal(degraded.scope, 'partial')
+  assert.equal(degraded.snapshots.length, 1)
+  assert.equal(degraded.snapshots[0].occurred_at, live.occurred_at)
+  assert.equal(degraded.snapshots[0].payload.primary_state, 'working')
+  assert.equal(degraded.snapshots[0].payload.confidence, 'inferred')
+  assert.ok(degraded.snapshots[0].payload.blind_spots.includes('turn_boundary'))
+  // A second unreadable scan does not indefinitely re-degrade the already degraded snapshot.
+  await assert.rejects(scanResult(home, { previousSnapshots: degraded.snapshots }))
 })
 
 test('A subagent with a missing parent keeps its identity and declares the topology gap', async t => {
@@ -327,7 +383,9 @@ test('a transient unindexed writer does not hide indexed sessions or trigger ful
   writeFileSync(path, rollout('live', { type: 'task_started', turn_id: 'a' }))
   const releaseTransient = await hold(t, locks, 'transient')
   await hold(t, locks, 'live')
-  assert.deepEqual((await scan(home)).map(row => row.instance_id), ['codex:live'])
+  const direct = await scanResult(home)
+  assert.equal(direct.scope, 'partial')
+  assert.deepEqual(direct.snapshots.map(row => row.instance_id), ['codex:live'])
 
   for (const command of ['scan', 'watch']) {
     const monitor = await scanner(t, home, command)
@@ -411,4 +469,53 @@ test('scan and watch use stable, independent source IDs for each Codex profile',
     ids.add(await source(b))
   }
   assert.equal(ids.size, 4)
+})
+
+test('Pure-Node Codex lock probe runs without python3 on PATH and resolves writer PID', async t => {
+  const { home, locks, state } = fixture(t)
+  const path = join(home, 'live.jsonl')
+  addThread(state, 'live', path, 'cli', 'legacy')
+  writeFileSync(path, rollout('live', { type: 'task_started', turn_id: 'a' }))
+  const release = await hold(t, locks, 'live', 'opened', 'shared')
+  const prevPath = process.env.PATH
+  process.env.PATH = '/nonexistent'
+  try {
+    const active = await scan(home)
+    assert.deepEqual(active.map(m => m.instance_id), ['codex:live'])
+    assert.equal(active[0].payload.process?.pid, release.pid)
+    assert.equal(active[0].payload.process?.shared, true)
+    assert.ok(!active[0].payload.blind_spots.includes('process_liveness'))
+  } finally {
+    process.env.PATH = prevPath
+  }
+})
+
+test('Darwin lsof and Linux /proc/locks parsers isolate exclusive flock writers accurately', () => {
+  const realDir = '/private/tmp/codex/thread-writer-locks'
+  const valid = new Set(['live.lock', 'opened.lock', 'shared.lock', 'fcntl.lock'])
+  const lsofSample = [
+    'p101',
+    'f4', 'aw', 'l ', 'G0x2;0x2', `n${realDir}/opened.lock`,
+    'f5', 'ar', 'l ', 'G0x4001;0x2', `n${realDir}/shared.lock`,
+    'f6', 'au', 'l ', 'G0x4003;0x2', `n${realDir}/live.lock`,
+    'f7', 'aw', 'lW', 'G0x2;0x2', `n${realDir}/fcntl.lock`,
+    'f8', 'au', 'l ', 'G0x4003;0x2', 'n/private/tmp/other/live.lock',
+  ].join('\n')
+  const darwinWriters = parseLsofWriters(lsofSample, realDir, valid)
+  assert.deepEqual([...darwinWriters.entries()], [['live', 101], ['fcntl', 101]])
+
+  const procLocksSample = [
+    '1: FLOCK  ADVISORY  WRITE 222 103:02:987654 0 EOF',
+    '2: FLOCK  ADVISORY  READ  223 103:02:111111 0 EOF',
+    '3: POSIX  ADVISORY  WRITE 224 103:02:222222 0 EOF',
+    '4: FLOCK  ADVISORY  WRITE 225 1000:101:555555 0 EOF',
+  ].join('\n')
+  const linuxOwners = parseLinuxProcLocks(procLocksSample)
+  assert.equal(linuxOwners.size, 2)
+  // major=0x103, minor=0x02 -> (0x103 << 8) | 0x02 = 0x10302 = 66306
+  assert.equal(linuxOwners.get(`${0x10302n}:987654`), 222)
+  // major=0x1000 (high bits above 12-bit), minor=0x101 (high bits above 8-bit)
+  const expectedHighDev = ((0x1000n & 0xfffn) << 8n) | ((0x1000n & 0xfffff000n) << 32n)
+    | (0x101n & 0xffn) | ((0x101n & 0xffffff00n) << 12n)
+  assert.equal(linuxOwners.get(`${expectedHighDev}:555555`), 225)
 })

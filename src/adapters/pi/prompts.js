@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { scopedId, text } from './host.js'
+import { scopedId, text } from '../shared.js'
 
 const HUMAN_KINDS = new Set(['user_question', 'auth_or_trust', 'permission_approval'])
 const KNOWN_RESOLUTIONS = new Set(['approved', 'denied', 'answered', 'dismissed'])

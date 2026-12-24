@@ -7,12 +7,54 @@ import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
-  CLAUDE_EVENTS,
-  CODEX_EVENTS,
-  SYNC_EVENTS,
   runSetup,
   runUninstall,
 } from '../src/setup/index.js'
+
+const EXPECTED_CLAUDE_EVENTS = [
+  'SessionStart',
+  'UserPromptSubmit',
+  'Stop',
+  'StopFailure',
+  'Interrupt',
+  'SessionEnd',
+  'PreToolUse',
+  'PermissionRequest',
+  'PermissionDenied',
+  'PostToolUse',
+  'PostToolUseFailure',
+  'PostToolBatch',
+  'Elicitation',
+  'ElicitationResult',
+  'PreCompact',
+  'PostCompact',
+  'SubagentStart',
+  'SubagentStop',
+  'TeammateIdle',
+]
+
+const EXPECTED_CODEX_EVENTS = [
+  'SessionStart',
+  'SubagentStart',
+  'UserPromptSubmit',
+  'PreToolUse',
+  'PostToolUse',
+  'PreModelRequest',
+  'PostModelRequest',
+  'PreCompact',
+  'PostCompact',
+  'Interrupt',
+  'Stop',
+  'SubagentStop',
+  'SessionEnd',
+]
+
+const EXPECTED_SYNC_EVENTS = new Set([
+  'SessionStart',
+  'UserPromptSubmit',
+  'Stop',
+  'SessionEnd',
+])
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url))
 const BIN_PATH = join(REPO_ROOT, 'bin', 'agent-monitor.js')
@@ -229,7 +271,7 @@ test('setup --yes installs only PATH-detected harnesses, is idempotent, and outp
     assert.equal(await exists(join(homeDir, '.gemini', 'config', 'hooks.json')), false)
 
     const claudeJson = await readJson(claudeSettingsPath)
-    for (const event of CLAUDE_EVENTS) {
+    for (const event of EXPECTED_CLAUDE_EVENTS) {
       assert.equal(claudeJson.hooks[event].length, 1)
       assert.equal(claudeJson.hooks[event][0].hooks[0].async, true)
     }
@@ -284,13 +326,13 @@ test('setup --yes --hook-runtime bun --sync generates Bun and sync event configs
     const codexJson = await readJson(join(homeDir, '.codex', 'hooks.json'))
 
     for (const [harness, json, events] of [
-      ['claude', claudeJson, CLAUDE_EVENTS],
-      ['codex', codexJson, CODEX_EVENTS],
+      ['claude', claudeJson, EXPECTED_CLAUDE_EVENTS],
+      ['codex', codexJson, EXPECTED_CODEX_EVENTS],
     ]) {
       for (const event of events) {
         const entry = json.hooks[event][0].hooks[0]
         assert.ok(entry.command.startsWith(`${bunBin} --no-env-file --no-install `))
-        if (SYNC_EVENTS.has(event)) {
+        if (EXPECTED_SYNC_EVENTS.has(event)) {
           assert.equal(Object.hasOwn(entry, 'async'), false, `${harness}.${event} should be sync`)
           assert.ok(entry.command.endsWith(`hook ${harness} --sync`))
         } else {
@@ -639,7 +681,7 @@ test('Fresh repo without node_modules can run setup --yes via CLI subprocess and
     await cp(join(REPO_ROOT, 'bin'), join(freshRepo, 'bin'), { recursive: true })
     await cp(join(REPO_ROOT, 'src', 'harnesses.json'), join(freshRepo, 'src', 'harnesses.json'))
     await cp(join(REPO_ROOT, 'src', 'setup'), join(freshRepo, 'src', 'setup'), { recursive: true })
-    await cp(join(REPO_ROOT, 'src', 'adapters', 'profile.js'), join(freshRepo, 'src', 'adapters', 'profile.js'))
+    await cp(join(REPO_ROOT, 'src', 'adapters', 'shared.js'), join(freshRepo, 'src', 'adapters', 'shared.js'))
 
     const patch = join(homeDir, '.dsh/profiles/web/cordis.patch.yml')
     await mkdir(dirname(patch), { recursive: true })

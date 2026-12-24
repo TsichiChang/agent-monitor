@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { catalog, project, frameError } from './schema.js'
 
 export const MAX_FRAME_BYTES = 64 * 1024
@@ -94,4 +95,22 @@ export function encodeFrame(input) {
   delete payload.error_message
   for (const blocker of payload.pending_blockers ?? []) delete blocker.summary
   return serializeWithinLimit(frame)
+}
+
+export function encodeMessage(source, message, seq) {
+  if (!source || !message) return null
+  const { adapter_id, harness, source_kind } = source
+  const { type, instance_id, payload, occurred_at = new Date().toISOString() } = message
+  return encodeFrame({
+    protocol_version: '1.0',
+    event_id: randomUUID(),
+    adapter_id,
+    harness,
+    source_kind,
+    occurred_at,
+    seq,
+    type,
+    instance_id,
+    payload,
+  })
 }

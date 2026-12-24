@@ -1023,3 +1023,89 @@ test('snapshot reasons stay within their primary state and lifecycle, with one s
     { kind: 'auth_or_trust' }, { kind: 'permission_approval', blocker_id: 'q' },
   ])
 })
+
+test('multi-source lease expiry honors per-row renewals and records the latest expiry on clock jumps', () => {
+  const { send, advance, instance } = monitor({ leaseMs: 100 })
+  const daemon = { adapter_id: 'daemon', source_kind: 'daemon' }
+  const poller = { adapter_id: 'poller', source_kind: 'poller' }
+  const active = { primary_state: 'working', lifecycle: 'alive' }
+
+  send('adapter.hello', { connection_mode: 'persistent', adapter_epoch: 'd1' }, daemon, 'd')
+  send('adapter.hello', { connection_mode: 'persistent', adapter_epoch: 'p1' }, poller, 'p')
+  send('turn.started', {}, daemon, 'd')
+  send('turn.started', {}, { ...daemon, instance_id: 'other' }, 'd')
+  send('state.snapshot', active, poller, 'p')
+  send('state.snapshot', active, { ...poller, instance_id: 'other' }, 'p')
+
+  advance(40)
+  const partial = { sync_id: 'part', scope: 'partial', reason: 'resync' }
+  send('adapter.sync_start', partial, poller, 'p')
+  send('state.snapshot', { ...active, sync_id: 'part' }, poller, 'p')
+  send('adapter.sync_end', { ...partial, snapshot_count: 1 }, poller, 'p')
+
+  advance(60)
+  assert.equal(instance('other').reason, 'heartbeat_timeout')
+  assert.equal(instance('other').state_since, iso(100))
+  assert.equal(instance().primary_state, 'working')
+
+  // Jumping across staggered leases records the last expired deadline.
+  send('adapter.hello', { connection_mode: 'persistent', adapter_epoch: 'd2' }, daemon, 'd2')
+  send('turn.activity', {}, daemon, 'd2')
+  advance(200)
+  assert.equal(instance().reason, 'heartbeat_timeout')
+  assert.equal(instance().state_since, iso(200))
+})
+
+test('full sync unbinds missing sources without overriding another active lease, and ended clears row leases', () => {
+  const { core, send, advance, instance } = monitor({ leaseMs: 100, reconnectGraceMs: 0 })
+  const scan = { adapter_id: 'scan', source_kind: 'poller' }
+  const daemon = { adapter_id: 'daemon', source_kind: 'daemon' }
+  const active = { primary_state: 'working', lifecycle: 'alive' }
+
+  send('adapter.hello', { connection_mode: 'persistent', adapter_epoch: 's1' }, scan, 's')
+  send('adapter.hello', { connection_mode: 'persistent', adapter_epoch: 'd1' }, daemon, 'd')
+  send('state.snapshot', active, scan, 's')
+  send('turn.started', {}, daemon, 'd')
+
+  const full = { sync_id: 'full', scope: 'full', reason: 'resync' }
+  send('adapter.sync_start', full, scan, 's')
+  send('adapter.sync_end', { ...full, snapshot_count: 0 }, scan, 's')
+  assert.equal(instance().reason, 'running')
+
+  core.eof('d')
+  assert.equal(instance().reason, 'adapter_disconnected')
+
+  // Partial row leases from before an instance ends cannot linger into a resumed lifecycle.
+  send('adapter.hello', { connection_mode: 'persistent', adapter_epoch: 's2' }, scan, 's2')
+  const part = { sync_id: 'part', scope: 'partial', reason: 'resync' }
+  send('adapter.sync_start', part, scan, 's2')
+  send('state.snapshot', { ...active, sync_id: 'part' }, scan, 's2')
+  send('adapter.sync_end', { ...part, snapshot_count: 1 }, scan, 's2')
+  send('instance.ended', { reason: 'exited' }, daemon, 'd-end')
+  advance(60)
+  send('turn.started', {}, { adapter_id: 'hook', source_kind: 'hook' }, 'h')
+  advance(40)
+  assert.equal(instance().reason, 'running')
+})
+
+test('a late startup backfill from a superseded adapter does not overwrite active blind spots, and reparenting clears parent_lost', () => {
+  const { send, advance, instance } = monitor()
+  const acp = { adapter_id: 'acp', source_kind: 'acp' }
+  const hook = { adapter_id: 'hook', source_kind: 'hook' }
+
+  send('turn.started', {}, acp)
+  advance(10)
+  send('instance.started', { metadata: { cwd: '/repo' }, blind_spots: ['approval_state'] }, { ...hook, occurred_at: iso(0) }, 'late')
+  assert.equal(instance().metadata.cwd, '/repo')
+  assert.deepEqual(instance().blind_spots, [])
+
+  send('instance.started', {}, { instance_id: 'live-parent' })
+  send('instance.started', { topology: { parent_instance_id: 'root', link_confidence: 'heuristic' } }, { instance_id: 'child' })
+  send('instance.ended', { reason: 'exited' })
+  assert.equal(instance('child').parent_lost, true)
+
+  advance(10)
+  send('topology.linked', { parent_instance_id: 'live-parent', link_confidence: 'explicit' }, { instance_id: 'child' })
+  assert.equal(instance('child').parent_lost, false)
+  assert.equal(instance('child').session_id, 'live-parent')
+})

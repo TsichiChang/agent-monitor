@@ -6,21 +6,65 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
-  CLAUDE_EVENTS,
-  CODEX_EVENTS,
-  SYNC_EVENTS,
   applyPlan,
-  checkRepoDependencies,
-  detectEnvironment,
   inspectAll,
-  inspectHarness,
-  isManagedCommand,
-  parseManagedPiExtension,
   planSetup,
   planUninstall,
+} from '../src/setup/index.js'
+import {
+  isManagedCommand,
   quoteShellArg,
   splitShellArgs,
-} from '../src/setup/index.js'
+} from '../src/setup/commands.js'
+
+const EXPECTED_CLAUDE_EVENTS = [
+  'SessionStart',
+  'UserPromptSubmit',
+  'Stop',
+  'StopFailure',
+  'Interrupt',
+  'SessionEnd',
+  'PreToolUse',
+  'PermissionRequest',
+  'PermissionDenied',
+  'PostToolUse',
+  'PostToolUseFailure',
+  'PostToolBatch',
+  'Elicitation',
+  'ElicitationResult',
+  'PreCompact',
+  'PostCompact',
+  'SubagentStart',
+  'SubagentStop',
+  'TeammateIdle',
+]
+
+const EXPECTED_CODEX_EVENTS = [
+  'SessionStart',
+  'SubagentStart',
+  'UserPromptSubmit',
+  'PreToolUse',
+  'PostToolUse',
+  'PreModelRequest',
+  'PostModelRequest',
+  'PreCompact',
+  'PostCompact',
+  'Interrupt',
+  'Stop',
+  'SubagentStop',
+  'SessionEnd',
+]
+
+const EXPECTED_SYNC_EVENTS = new Set([
+  'SessionStart',
+  'UserPromptSubmit',
+  'Stop',
+  'SessionEnd',
+])
+
+async function inspectOne(harness, ctx) {
+  return (await inspectAll({ ...ctx, harnesses: [harness] })).harnesses[0]
+}
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url))
 const BIN_PATH = join(REPO_ROOT, 'bin', 'agent-monitor.js')
@@ -59,19 +103,22 @@ async function exists(filePath) {
 test('Repository dependency check distinguishes ready, missing_validators and missing_dependencies', async () => {
   const root = await makeTempDir()
   try {
+    const homeDir = join(root, 'home')
+    const base = { homeDir, env: { HOME: homeDir }, pathEnv: '', harnesses: [] }
+
     const emptyRepo = join(root, 'empty')
     await mkdir(emptyRepo, { recursive: true })
-    assert.equal((await checkRepoDependencies({ repoDir: emptyRepo })).status, 'missing_dependencies')
+    assert.equal((await inspectAll({ ...base, repoDir: emptyRepo })).repo.status, 'missing_dependencies')
 
     const noValidatorsRepo = join(root, 'no-validators')
     await mkdir(join(noValidatorsRepo, 'node_modules'), { recursive: true })
-    assert.equal((await checkRepoDependencies({ repoDir: noValidatorsRepo })).status, 'missing_validators')
+    assert.equal((await inspectAll({ ...base, repoDir: noValidatorsRepo })).repo.status, 'missing_validators')
 
     const readyRepo = join(root, 'ready')
     await mkdir(join(readyRepo, 'node_modules'), { recursive: true })
     await mkdir(join(readyRepo, 'src'), { recursive: true })
     await writeFile(join(readyRepo, 'src', 'validators.cjs'), 'module.exports = {}\n', 'utf8')
-    assert.equal((await checkRepoDependencies({ repoDir: readyRepo })).status, 'ready')
+    assert.equal((await inspectAll({ ...base, repoDir: readyRepo })).repo.status, 'ready')
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -106,7 +153,7 @@ test('Harness detection checks PATH executables, config directories, defaultSele
       CLAUDE_CONFIG_DIR: customClaudeDir,
       CODEX_HOME: customCodexDir,
     }
-    const detected = await detectEnvironment({ homeDir, env, pathEnv: binDir, repoDir: REPO_ROOT })
+    const detected = await inspectAll({ homeDir, env, pathEnv: binDir, repoDir: REPO_ROOT })
     assert.equal(detected.bunPath, bunBin)
 
     const byName = Object.fromEntries(detected.harnesses.map(h => [h.harness, h]))
@@ -137,7 +184,7 @@ test('Harness detection checks PATH executables, config directories, defaultSele
   }
 })
 
-test('Shell quoting, command recognition and pi extension parsing handle spaces and quotes safely', () => {
+test('POSIX shell quoting, tokenization and managed-command recognition handle spaces and quotes safely', () => {
   assert.equal(quoteShellArg('/usr/local/bin/node'), '/usr/local/bin/node')
   assert.equal(quoteShellArg("/Users/o'connor/my repo/bin/agent-monitor.js"), "'/Users/o'\\''connor/my repo/bin/agent-monitor.js'")
 
@@ -151,16 +198,11 @@ test('Shell quoting, command recognition and pi extension parsing handle spaces 
     'claude',
     '--sync',
   ])
-  assert.equal(isManagedCommand(quotedCmd, 'hook', 'claude'), true)
-  assert.equal(isManagedCommand(quotedCmd, 'hook', 'codex'), false)
+  assert.equal(isManagedCommand(quotedCmd, 'hook', 'claude', { allowedFlags: ['--sync'] }), true)
+  assert.equal(isManagedCommand(quotedCmd, 'hook', 'claude'), false)
+  assert.equal(isManagedCommand(quotedCmd, 'hook', 'codex', { allowedFlags: ['--sync'] }), false)
   assert.equal(isManagedCommand("sh -c 'tee >(/usr/bin/node /repo/bin/agent-monitor.js statusline agy) | /my/status'", 'statusline', 'agy'), false)
   assert.equal(isManagedCommand('/usr/bin/node /repo/bin/agent-monitor.js statusline agy | cat', 'statusline', 'agy'), false)
-
-  assert.deepEqual(
-    parseManagedPiExtension("export { default } from '/Users/o\\'connor/agent-monitor/src/adapters/pi.js'\n"),
-    { specifier: "/Users/o'connor/agent-monitor/src/adapters/pi.js" },
-  )
-  assert.equal(parseManagedPiExtension("import foo from 'bar'\nexport default foo\n"), null)
 })
 
 test('Managed setup preserves user fields, stays idempotent, migrates paths and switches runtime/sync', async () => {
@@ -230,9 +272,9 @@ test('Managed setup preserves user fields, stays idempotent, migrates paths and 
     assert.equal(claudeJson.hooks.CustomUserEvent.length, 1)
     assert.equal(claudeJson.hooks.SessionStart.length, 2)
     assert.equal(claudeJson.hooks.SessionStart[0].matcher, 'startup')
-    for (const event of CLAUDE_EVENTS) {
+    for (const event of EXPECTED_CLAUDE_EVENTS) {
       const entries = claudeJson.hooks[event].flatMap(g => g.hooks)
-      const managed = entries.filter(e => isManagedCommand(e.command, 'hook', 'claude'))
+      const managed = entries.filter(e => isManagedCommand(e.command, 'hook', 'claude', { allowedFlags: ['--sync'] }))
       assert.equal(managed.length, 1, `expected 1 managed claude entry for ${event}`)
       assert.equal(managed[0].async, true)
     }
@@ -242,9 +284,9 @@ test('Managed setup preserves user fields, stays idempotent, migrates paths and 
     assert.equal(codexJson.keepMe, true)
     assert.equal(codexJson.hooks.PermissionRequest, undefined)
     assert.equal(codexJson.hooks.Stop.length, 2)
-    for (const event of CODEX_EVENTS) {
+    for (const event of EXPECTED_CODEX_EVENTS) {
       const entries = codexJson.hooks[event].flatMap(g => g.hooks)
-      const managed = entries.filter(e => isManagedCommand(e.command, 'hook', 'codex'))
+      const managed = entries.filter(e => isManagedCommand(e.command, 'hook', 'codex', { allowedFlags: ['--sync'] }))
       assert.equal(managed.length, 1, `expected 1 managed codex entry for ${event}`)
       assert.equal(managed[0].async, true)
     }
@@ -298,12 +340,14 @@ test('Managed setup preserves user fields, stays idempotent, migrates paths and 
 
     // Check bun flags and sync vs async events on claude & codex without duplicates
     const claudeMigrated = await readJson(claudeSettingsPath)
-    for (const event of CLAUDE_EVENTS) {
-      const managed = claudeMigrated.hooks[event].flatMap(g => g.hooks).filter(e => isManagedCommand(e.command, 'hook', 'claude'))
+    for (const event of EXPECTED_CLAUDE_EVENTS) {
+      const managed = claudeMigrated.hooks[event]
+        .flatMap(g => g.hooks)
+        .filter(e => isManagedCommand(e.command, 'hook', 'claude', { allowedFlags: ['--sync'] }))
       assert.equal(managed.length, 1)
       assert.match(managed[0].command, /--no-env-file --no-install/)
       assert.ok(managed[0].command.includes('repo v2'))
-      if (SYNC_EVENTS.has(event)) {
+      if (EXPECTED_SYNC_EVENTS.has(event)) {
         assert.equal(Object.hasOwn(managed[0], 'async'), false, `${event} should omit async in sync mode`)
         assert.equal(managed[0].command.endsWith(' --sync'), true, `${event} should append --sync`)
       } else {
@@ -313,10 +357,12 @@ test('Managed setup preserves user fields, stays idempotent, migrates paths and 
     }
 
     const codexMigrated = await readJson(codexHooksPath)
-    for (const event of CODEX_EVENTS) {
-      const managed = codexMigrated.hooks[event].flatMap(g => g.hooks).filter(e => isManagedCommand(e.command, 'hook', 'codex'))
+    for (const event of EXPECTED_CODEX_EVENTS) {
+      const managed = codexMigrated.hooks[event]
+        .flatMap(g => g.hooks)
+        .filter(e => isManagedCommand(e.command, 'hook', 'codex', { allowedFlags: ['--sync'] }))
       assert.equal(managed.length, 1)
-      if (SYNC_EVENTS.has(event)) {
+      if (EXPECTED_SYNC_EVENTS.has(event)) {
         assert.equal(Object.hasOwn(managed[0], 'async'), false)
         assert.equal(managed[0].command.endsWith(' --sync'), true)
       } else {
@@ -366,7 +412,7 @@ test('agy custom statusLine conflict skips settings.json while completing hooks.
     assert.ok(hooksJson['agent-monitor'])
 
     // Inspection shows conflict with managed hooks present
-    const inspected = await inspectHarness('agy', ctx)
+    const inspected = await inspectOne('agy', ctx)
     assert.equal(inspected.status, 'conflict')
     assert.equal(inspected.hasManagedConfig, true)
     assert.equal(inspected.files.find(f => f.role === 'hooks').status, 'installed')
@@ -396,7 +442,7 @@ test('agy reports partial status when only hooks.json is installed without statu
     // Remove statusLine from settings.json -> partial
     const agySettingsPath = join(homeDir, '.gemini', 'antigravity-cli', 'settings.json')
     await writeJson(agySettingsPath, { model: 'gemini-3' })
-    const inspected = await inspectHarness('agy', ctx)
+    const inspected = await inspectOne('agy', ctx)
     assert.equal(inspected.status, 'partial')
     assert.equal(inspected.hasManagedConfig, true)
   } finally {
@@ -415,7 +461,7 @@ test('pi non-managed agent-monitor.js refuses overwrite on setup and refuses del
 
     const ctx = { homeDir, env: { HOME: homeDir }, pathEnv: '', repoDir: REPO_ROOT, harnesses: ['pi'] }
 
-    const inspected = await inspectHarness('pi', ctx)
+    const inspected = await inspectOne('pi', ctx)
     assert.equal(inspected.status, 'conflict')
     assert.equal(inspected.hasManagedConfig, false)
 
@@ -432,6 +478,12 @@ test('pi non-managed agent-monitor.js refuses overwrite on setup and refuses del
     const uninstallRes = await applyPlan(uninstallPlan)
     assert.equal(uninstallRes.skipped.length, 1)
     assert.equal(await readFile(piExtPath, 'utf8'), customScript)
+
+    // A previously managed pi extension using double quotes and a trailing semicolon is recognized as outdated and upgraded.
+    await writeFile(piExtPath, 'export { default } from "/old/o\'connor/src/adapters/pi.js";\n', 'utf8')
+    assert.equal((await inspectOne('pi', ctx)).status, 'outdated')
+    await applyPlan(await planSetup(ctx))
+    assert.equal((await inspectOne('pi', ctx)).status, 'installed')
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -605,7 +657,7 @@ test('CLI status subcommand works without ajv/node_modules, filters by --harness
     await writeJson(join(bareRepo, 'package.json'), { name: 'agent-monitor', type: 'module' })
     await cp(BIN_PATH, join(bareRepo, 'bin', 'agent-monitor.js'))
     await cp(join(REPO_ROOT, 'src', 'harnesses.json'), join(bareRepo, 'src', 'harnesses.json'))
-    await cp(join(REPO_ROOT, 'src', 'adapters', 'profile.js'), join(bareRepo, 'src', 'adapters', 'profile.js'))
+    await cp(join(REPO_ROOT, 'src', 'adapters', 'shared.js'), join(bareRepo, 'src', 'adapters', 'shared.js'))
     await cp(join(REPO_ROOT, 'src', 'setup'), join(bareRepo, 'src', 'setup'), { recursive: true })
 
     await createFakeExecutable(binDir, 'claude', true)
@@ -693,9 +745,9 @@ test('Setup rejects missing bun runtime, deduplicates repeated managed hooks and
         ],
       },
     })
-    assert.equal((await inspectHarness('claude', baseCtx)).status, 'outdated')
+    assert.equal((await inspectOne('claude', baseCtx)).status, 'outdated')
     await applyPlan(await planSetup({ ...baseCtx, harnesses: ['claude'] }))
-    assert.equal((await inspectHarness('claude', baseCtx)).status, 'installed')
+    assert.equal((await inspectOne('claude', baseCtx)).status, 'installed')
     const deduped = await readJson(claudePath)
     assert.equal(deduped.hooks.Stop.length, 1)
 
@@ -704,7 +756,7 @@ test('Setup rejects missing bun runtime, deduplicates repeated managed hooks and
     const badNested = '{\n  "hooks": {\n    "Stop": "not-an-array"\n  }\n}\n'
     await mkdir(dirname(codexPath), { recursive: true })
     await writeFile(codexPath, badNested, 'utf8')
-    assert.equal((await inspectHarness('codex', baseCtx)).status, 'invalid_config')
+    assert.equal((await inspectOne('codex', baseCtx)).status, 'invalid_config')
     const badPlan = await planSetup({ ...baseCtx, harnesses: ['codex'] })
     assert.equal(badPlan.hasErrors, true)
     assert.equal(badPlan.hasChanges, false)

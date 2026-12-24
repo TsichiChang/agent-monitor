@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { errorKind, instanceId, text } from './common.js'
+import { errorKind, instanceId } from '../agy.js'
+import { text } from '../shared.js'
 
 const SESSION_METHODS = new Set([
   'session/new',
