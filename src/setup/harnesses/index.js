@@ -2,6 +2,7 @@ import catalog from '../../harnesses.json' with { type: 'json' }
 import { createAgyHarness } from './agy.js'
 import { createDshHarness } from './dsh.js'
 import { createClaudeHarness, createCodexHarness } from './hook-settings.js'
+import { createOpenClawHarness } from './openclaw.js'
 import { createPiHarness } from './pi.js'
 
 const HARNESS_FACTORIES = {
@@ -9,6 +10,7 @@ const HARNESS_FACTORIES = {
   codex: createCodexHarness,
   agy: createAgyHarness,
   pi: createPiHarness,
+  openclaw: createOpenClawHarness,
 }
 
 function buildHarnessConfig(entry) {

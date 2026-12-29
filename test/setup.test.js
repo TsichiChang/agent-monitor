@@ -250,7 +250,7 @@ test('Managed setup preserves user fields, stays idempotent, migrates paths and 
     const plan1 = await planSetup(baseCtx)
     assert.equal(plan1.hasChanges, true)
     const res1 = await applyPlan(plan1)
-    assert.equal(res1.created.length, 3) // pi extension, DSH Web and Desktop profiles
+    assert.equal(res1.created.length, 4) // pi extension, DSH Web/Desktop profiles, OpenClaw config
     assert.equal(res1.updated.length, 4) // claude, codex, agy hooks, agy settings updated
     assert.equal(res1.backups.length, 4)
 
@@ -585,8 +585,8 @@ test('Precision uninstall removes only managed entries, preserves post-install u
     const res = await applyPlan(uninstallPlan)
 
     assert.equal(res.updated.length, 4)
-    assert.equal(res.deleted.length, 3) // pi extension and both generated DSH patches
-    assert.equal(res.backups.length, 7)
+    assert.equal(res.deleted.length, 4) // pi extension, both generated DSH patches, and generated OpenClaw config
+    assert.equal(res.backups.length, 8)
 
     // Claude preserves editor + user Stop hook, cleans all other 18 empty event arrays
     const claudeAfter = await readJson(claudePath)
@@ -636,7 +636,7 @@ test('dryRun mode produces full plan summary with zero filesystem writes', async
     const plan = await planSetup(ctx)
     const result = await applyPlan(plan, { dryRun: true })
     assert.equal(result.dryRun, true)
-    assert.equal(result.created.length, 7)
+    assert.equal(result.created.length, 8)
     assert.equal(result.backups.length, 0)
     assert.deepEqual(await readdir(homeDir), [])
   } finally {
