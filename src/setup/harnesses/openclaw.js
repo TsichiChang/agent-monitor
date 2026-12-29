@@ -3,16 +3,14 @@ import { dirname, isAbsolute, join } from 'node:path'
 import {
   buildGatewayObserverDocument,
   buildGatewayObserverPlanPlaceholder,
-  checkNoSymlinkDir,
   formatPairingRequiredGuidance,
   generateDeviceIdentity,
   parseGatewayObserverContent,
   readGatewayStatus,
-  readNoSymlinkFile,
   resolveGatewayObserverPaths,
   resolveOpenClawConfigPaths,
 } from '../openclaw-gateway-state.js'
-import { readTextFile, safeRemoveEmptyDir } from '../fs.js'
+import { checkNoSymlinkDir, readNoSymlinkFile, safeRemoveEmptyDir } from '../fs.js'
 import { applyTextEdits, insertIntoContainer, parseJson5, removeFromContainer } from '../json5.js'
 
 const PLUGIN_ID = 'agent-monitor'
@@ -34,19 +32,12 @@ const OBSERVER_INVALID_ERROR = '无法安全解析 OpenClaw 本机 Gateway 订�
 const OBSERVER_CONFLICT_ERROR = '检测到 ~/.agent-monitor/openclaw/gateway-observer.json 为非受管文件，已安全跳过。'
 
 async function readConfigSafe(filePath) {
-  try {
-    if ((await lstat(filePath)).isSymbolicLink()) {
-      return { exists: true, ok: false, error: SYMLINK_ERROR }
-    }
-  } catch (error) {
-    if (error.code === 'ENOENT') return { exists: false }
-    return { exists: true, ok: false, error: '无法读取 OpenClaw 配置文件状态，请检查权限。' }
+  const result = await readNoSymlinkFile(filePath)
+  if (!result.exists || result.ok) return result
+  if (result.kind === 'symlink') {
+    return { exists: true, ok: false, error: SYMLINK_ERROR }
   }
-  const result = await readTextFile(filePath)
-  if (result.exists && !result.ok) {
-    return { exists: true, ok: false, error: '无法读取 OpenClaw 配置文件，请检查文件类型与权限。' }
-  }
-  return result
+  return { exists: true, ok: false, error: '无法读取 OpenClaw 配置文件，请检查文件类型与权限。' }
 }
 
 function commentBody(comment) {
@@ -402,7 +393,11 @@ export function createOpenClawHarness(meta) {
     } else {
       target.action = content === null ? 'delete' : file.exists ? 'update' : 'create'
       target.mode = 0o600
-      if (isObserver) target.dirMode = 0o700
+      if (isObserver) {
+        target.dirMode = 0o700
+        // Never copy the Ed25519 private key in gateway-observer.json into backups.
+        target.skipBackup = true
+      }
       target.originalMode = data.originalMode
       target.summary = isObserver
         ? (operation === 'setup'
@@ -419,41 +414,12 @@ export function createOpenClawHarness(meta) {
     return target
   }
 
-  function planOperation(inspected, operation) {
-    if (inspected.status === 'conflict') {
-      const fallbackReason = inspected.files.find(f => f.reason)?.reason ?? CONFLICT.reason
-      return {
-        status: 'conflict',
-        files: inspected.files.map(file => ({
-          role: file.role,
-          path: file.path,
-          exists: file.exists,
-          action: 'skip',
-          status: 'conflict',
-          reason: file.reason ?? fallbackReason,
-          ...(file.manualGuidance !== undefined ? { manualGuidance: file.manualGuidance } : {}),
-        })),
-      }
-    }
-
-    const files = inspected.files.map(file => planTargetFile(file, operation))
-    if (files.some(f => f.status === 'invalid_config')) {
-      return { status: 'invalid_config', files }
-    }
-    if (files.some(f => f.status === 'conflict') && files.every(f => f.action === 'skip' || f.action === 'noop')) {
-      return { status: 'conflict', files }
-    }
-    if (files.every(f => f.action === 'noop')) {
-      return { status: 'noop', files }
-    }
-    return { status: 'planned', files }
-  }
-
   return {
     id: meta.id,
     meta,
     usesCLI: meta.usesCLI !== false,
     redactContent: true,
+    allowPartialInvalidUninstall: true,
 
     resolvePaths(context) {
       const { configDirs, configPath } = resolveOpenClawConfigPaths(context)
@@ -496,11 +462,42 @@ export function createOpenClawHarness(meta) {
     },
 
     planSetup(inspected) {
-      return planOperation(inspected, 'setup')
+      if (inspected.status === 'conflict') {
+        const fallbackReason = inspected.files.find(f => f.reason)?.reason ?? CONFLICT.reason
+        return {
+          status: 'conflict',
+          files: inspected.files.map(file => ({
+            role: file.role,
+            path: file.path,
+            exists: file.exists,
+            action: 'skip',
+            status: 'conflict',
+            reason: file.reason ?? fallbackReason,
+            ...(file.manualGuidance !== undefined ? { manualGuidance: file.manualGuidance } : {}),
+          })),
+        }
+      }
+      const files = inspected.files.map(file => planTargetFile(file, 'setup'))
+      return {
+        status: files.every(f => f.action === 'noop') ? 'noop' : 'planned',
+        files,
+      }
     },
 
     planUninstall(inspected) {
-      return planOperation(inspected, 'uninstall')
+      // Plan each file independently on uninstall so a corrupted/conflicted openclaw.json
+      // is safely skipped while healthy managed gateway-observer.json is still deleted cleanly.
+      const files = inspected.files.map(file => planTargetFile(file, 'uninstall'))
+      if (files.some(f => f.action === 'update' || f.action === 'delete')) {
+        return { status: 'planned', files }
+      }
+      if (files.some(f => f.status === 'invalid_config')) {
+        return { status: 'invalid_config', files }
+      }
+      if (files.some(f => f.status === 'conflict')) {
+        return { status: 'conflict', files }
+      }
+      return { status: 'noop', files }
     },
 
     async materializeContent(file) {

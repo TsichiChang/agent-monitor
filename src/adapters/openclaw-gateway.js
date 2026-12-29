@@ -7,10 +7,7 @@ import { parseJson5 } from '../setup/json5.js'
 import {
   clearGatewayStatus,
   loadActiveGatewayObserver,
-  OPENCLAW_GATEWAY_CLIENT_ID,
-  OPENCLAW_GATEWAY_CLIENT_MODE,
-  OPENCLAW_GATEWAY_ROLE,
-  OPENCLAW_GATEWAY_SCOPES,
+  OPENCLAW_GATEWAY_CLIENT_PROFILE,
   readNoSymlinkFile,
   resolveGatewayObserverPaths,
   resolveOpenClawConfigPaths,
@@ -18,11 +15,19 @@ import {
   writePairingRequiredStatus,
 } from '../setup/openclaw-gateway-state.js'
 import { createPersistent } from '../transport.js'
+import {
+  classifyOpenClawErrorKind,
+  cleanOpenClawMetadata,
+  formatOpenClawModel,
+  OPENCLAW_HARNESS,
+  OPENCLAW_RUNTIME_EXECUTABLES,
+  OPENCLAW_VALUE_FLAGS,
+  openClawInstanceId,
+} from './openclaw-shared.js'
 import { isMonitorDisabled, scopedId, text } from './shared.js'
 
 const execFileAsync = promisify(execFile)
 
-const HARNESS = 'openclaw'
 const DEFAULT_PORT = 18789
 const DEV_PROFILE_PORT = 19001
 const DEFAULT_RECONNECT_MIN_MS = 250
@@ -41,13 +46,6 @@ const NON_TUI_CHANNELS = new Set([
 
 const NON_TUI_CREATED_VIA = new Set(['channel', 'cron', 'talk', 'internal'])
 const NON_TUI_KEY_SEGMENT_RE = /(?:^|:)(?:cron|heartbeat|webchat|telegram|discord|slack|whatsapp|signal|imessage|feishu|lark|dingtalk|wecom|line|matrix|irc|teams|msteams|googlechat|webhook|channel)(?::|$)/i
-
-const RUNTIME_EXECUTABLES = new Set(['node', 'node.exe', 'bun', 'bun.exe', 'deno', 'deno.exe'])
-const OPENCLAW_VALUE_FLAGS = new Set([
-  '-p', '--profile', '-c', '--config', '--state-dir', '--log-level',
-  '--port', '--url', '--token', '--password', '--session', '--agent',
-  '-m', '--message', '--target',
-])
 
 function isLoopbackWsUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false
@@ -169,30 +167,6 @@ async function resolveLocalGatewayConnection({ homeDir, env, gatewayUrl }) {
   return { url, auth, signingToken }
 }
 
-function formatModel(provider, modelId) {
-  const cleanModel = text(modelId)
-  if (!cleanModel) return undefined
-  const cleanProvider = text(provider)
-  if (cleanProvider && !cleanModel.startsWith(`${cleanProvider}/`)) {
-    return text(`${cleanProvider}/${cleanModel}`, 128) ?? text(cleanModel, 128)
-  }
-  return text(cleanModel, 128)
-}
-
-function classifyErrorKind(error, errorKind) {
-  const kindRaw = typeof errorKind === 'string' ? errorKind.toLowerCase() : ''
-  if (kindRaw === 'rate_limit' || kindRaw === 'quota_exhausted') return 'quota_exhausted'
-  if (kindRaw === 'timeout' || kindRaw === 'api_error' || kindRaw === 'context_length' || kindRaw === 'refusal') {
-    return 'api_error'
-  }
-  const raw = typeof error === 'string' ? error.toLowerCase() : ''
-  if (raw.includes('quota') || raw.includes('rate limit') || raw.includes('429')) return 'quota_exhausted'
-  if (raw.includes('api') || raw.includes('http') || raw.includes('provider') || raw.includes('upstream') || raw.includes('timeout')) {
-    return 'api_error'
-  }
-  return 'runtime_error'
-}
-
 function isActiveTuiPresence(entry) {
   if (!entry || typeof entry !== 'object') return false
   if (entry.reason === 'disconnect' || entry.offline === true || entry.connected === false) return false
@@ -230,25 +204,26 @@ function extractPresenceSessionKeys(entry) {
   return [...new Set(keys)]
 }
 
-function cleanMetadata(meta) {
-  const out = {}
-  if (text(meta.cwd, 1024)) out.cwd = text(meta.cwd, 1024)
-  if (text(meta.workspace_root, 1024)) out.workspace_root = text(meta.workspace_root, 1024)
-  if (text(meta.title, 512)) out.title = text(meta.title, 512)
-  if (text(meta.model, 128)) out.model = text(meta.model, 128)
-  return out
-}
-
 function extractRowMetadata(row) {
   if (!row || typeof row !== 'object') return {}
-  const title = text(row.label ?? row.autoLabel ?? row.displayName ?? row.derivedTitle, 512)
-  const model = formatModel(row.modelProvider, row.activeModel ?? row.model)
-  const cwd = text(row.execCwd ?? row.cwd ?? row.spawnedCwd ?? row.workspaceDir ?? row.spawnedWorkspaceDir, 1024)
+  const title = text(row.label ?? row.autoLabel ?? row.displayName ?? row.derivedTitle)
+  const model = formatOpenClawModel(row.modelProvider, row.activeModel ?? row.model)
+  const cwd = text(row.execCwd ?? row.cwd ?? row.spawnedCwd ?? row.workspaceDir ?? row.spawnedWorkspaceDir)
   const workspace_root = text(
     row.worktree?.repoRoot ?? row.workspaceDir ?? row.spawnedWorkspaceDir ?? row.execCwd ?? row.cwd,
-    1024,
   )
-  return cleanMetadata({ title, model, cwd, workspace_root })
+  return cleanOpenClawMetadata({ title, model, cwd, workspace_root })
+}
+
+function mergeRowMetadata(row, incoming) {
+  let changed = false
+  for (const [k, v] of Object.entries(incoming)) {
+    if (v !== undefined && row.metadata[k] !== v) {
+      row.metadata[k] = v
+      changed = true
+    }
+  }
+  return changed
 }
 
 function mapBootstrapRowState(row) {
@@ -256,7 +231,7 @@ function mapBootstrapRowState(row) {
     return { state: 'working', reason: 'running' }
   }
   if (row?.status === 'failed' || row?.status === 'timeout' || row?.lastRunError) {
-    return { state: 'error', reason: classifyErrorKind(row.lastRunError, row.status) }
+    return { state: 'error', reason: classifyOpenClawErrorKind(row.lastRunError, row.status) }
   }
   if (row?.status === 'interrupted' || row?.status === 'killed' || row?.abortedLastRun === true) {
     return { state: 'idle', reason: 'user_interrupted' }
@@ -346,7 +321,7 @@ function parseOpenClawTuiProcess(entry) {
   let startIndex
   if (bin === 'openclaw' || bin === 'openclaw.mjs' || bin === 'openclaw.js') {
     startIndex = idx + 1
-  } else if (RUNTIME_EXECUTABLES.has(bin)) {
+  } else if (OPENCLAW_RUNTIME_EXECUTABLES.has(bin)) {
     let cursor = idx + 1
     while (cursor < argv.length && argv[cursor].startsWith('-')) cursor++
     if (cursor >= argv.length) return null
@@ -603,6 +578,7 @@ export async function watchOpenClawGateway({
     let stopped = false
     let ws = null
     let udsChannel = null
+    let configDirWatcher = null
     let reconnectTimer = null
     let processTimer = null
     let tickTimer = null
@@ -610,6 +586,11 @@ export async function watchOpenClawGateway({
     let reqCounter = 0
     let connected = false
     let bootstrapped = false
+    let hasBootstrappedOnce = false
+    let pairingPaused = false
+    let processRefreshGen = 0
+    let sessionsListInFlight = false
+    let sessionsListPending = false
     let deviceToken
     let sessionDefaults
     let tickIntervalMs = 15000
@@ -623,13 +604,9 @@ export async function watchOpenClawGateway({
     let activeRootBindings = new Map() // rootKey -> PresenceEntry[]
 
     const source = {
-      harness: HARNESS,
+      harness: OPENCLAW_HARNESS,
       source_kind: 'daemon',
       adapter_id: scopedId('openclaw-gateway:', identity.device.id.slice(0, 16)),
-    }
-
-    function instanceIdFor(key) {
-      return scopedId('openclaw:', key, 256)
     }
 
     function buildSnapshot(row) {
@@ -649,7 +626,7 @@ export async function watchOpenClawGateway({
         lifecycle: 'alive',
         pending_blockers: blockers,
         blind_spots: [],
-        metadata: cleanMetadata(row.metadata),
+        metadata: cleanOpenClawMetadata(row.metadata),
       }
       if (row.process) payload.process = { ...row.process }
       if (row.topology) payload.topology = { ...row.topology }
@@ -661,7 +638,7 @@ export async function watchOpenClawGateway({
       }
     }
 
-    function ensureUdsChannel() {
+    function ensureUdsChannel(initialSyncReason = 'bootstrap') {
       if (stopped || !bootstrapped) return undefined
       if (!udsChannel) {
         udsChannel = createPersistent(source, {
@@ -671,9 +648,43 @@ export async function watchOpenClawGateway({
             scope: 'full',
           }),
           defaultBlindSpots: [],
+          initialSyncReason,
         })
       }
       return udsChannel
+    }
+
+    function closeUdsChannel() {
+      const conn = udsChannel
+      udsChannel = null
+      if (conn) void conn.close()
+    }
+
+    function closeConfigDirWatcher() {
+      if (configDirWatcher) {
+        try { configDirWatcher.close() } catch {}
+        configDirWatcher = null
+      }
+    }
+
+    function attachConfigDirWatcher() {
+      if (stopped || configDirWatcher) return
+      const { configPath } = resolveOpenClawConfigPaths({ homeDir: resolvedHome, env })
+      const configDir = dirname(configPath)
+      if (!existsSync(configDir)) return
+      try {
+        const watcher = fsWatch(configDir, { persistent: false }, () => {
+          if (stopped || connected || ws || pairingPaused) return
+          reconnectDelay = reconnectMinMs
+          scheduleReconnect(20)
+        })
+        watcher.on('error', () => {
+          closeConfigDirWatcher()
+        })
+        configDirWatcher = watcher
+      } catch {
+        // Best-effort config watcher; backoff timer still retries cleanly.
+      }
     }
 
     function emit(row, type, payload = {}) {
@@ -810,15 +821,15 @@ export async function watchOpenClawGateway({
       return null
     }
 
-    function upsertTrackedSession(key, sessionRow, { parentKey, emitStart = true } = {}) {
+    function upsertTrackedSession(key, sessionRow, { parentKey, emitStart = true, occurredAt } = {}) {
       let existing = tracked.get(key)
       const metadata = extractRowMetadata(sessionRow)
-      const parentId = parentKey ? instanceIdFor(parentKey) : undefined
-      const instance_id = instanceIdFor(key)
+      const parentId = parentKey ? openClawInstanceId(parentKey) : undefined
+      const instance_id = openClawInstanceId(key)
       if (!instance_id) return null
 
       if (existing) {
-        Object.assign(existing.metadata, metadata)
+        const metaChanged = mergeRowMetadata(existing, metadata)
         if (parentKey && !existing.parentKey && parentId && parentId !== instance_id) {
           existing.parentKey = parentKey
           existing.topology = {
@@ -827,6 +838,9 @@ export async function watchOpenClawGateway({
             role: 'subagent',
           }
           emit(existing, 'topology.linked', { ...existing.topology })
+        }
+        if (metaChanged && emitStart && bootstrapped) {
+          emit(existing, 'state.snapshot', buildSnapshot(existing).payload)
         }
         return existing
       }
@@ -837,7 +851,7 @@ export async function watchOpenClawGateway({
         : undefined
 
       const parentRow = parentKey ? tracked.get(parentKey) : undefined
-      const mergedMetadata = cleanMetadata({
+      const mergedMetadata = cleanOpenClawMetadata({
         cwd: metadata.cwd ?? parentRow?.metadata.cwd,
         workspace_root: metadata.workspace_root ?? parentRow?.metadata.workspace_root,
         title: metadata.title,
@@ -850,7 +864,7 @@ export async function watchOpenClawGateway({
         agentId: sessionAgentId(key, sessionRow),
         parentKey,
         topology,
-        occurred_at: nowIso(),
+        occurred_at: occurredAt ?? nowIso(),
         state: initial.state,
         reason: initial.reason,
         compacting: false,
@@ -867,7 +881,7 @@ export async function watchOpenClawGateway({
         if (existing.state === 'idle' && existing.reason === 'initialized' && existing.blockers.size === 0) {
           const payload = {
             initial_reason: 'initialized',
-            metadata: cleanMetadata(existing.metadata),
+            metadata: cleanOpenClawMetadata(existing.metadata),
             blind_spots: [],
           }
           if (existing.process) payload.process = { ...existing.process }
@@ -881,6 +895,7 @@ export async function watchOpenClawGateway({
     }
 
     async function refreshProcessBindings({ emitChanges = true } = {}) {
+      const gen = ++processRefreshGen
       const rootSessions = []
       for (const [key, presenceEntries] of activeRootBindings) {
         const row = tracked.get(key)
@@ -900,7 +915,7 @@ export async function watchOpenClawGateway({
       } catch {
         rawProcesses = []
       }
-      if (stopped) return
+      if (stopped || !connected || gen !== processRefreshGen) return
 
       const resolved = resolveDeterministicProcesses(rootSessions, rawProcesses)
       for (const session of rootSessions) {
@@ -930,12 +945,53 @@ export async function watchOpenClawGateway({
       }
     }
 
-    async function reconcileTrackedSessions({ isBootstrap = false } = {}) {
+    async function fetchSessionsList() {
+      try {
+        return await sendRequest('sessions.list', {
+          includeDerivedTitles: true,
+          excludeCron: true,
+          excludeDock: true,
+        })
+      } catch {
+        if (stopped || !connected) return null
+        return await sendRequest('sessions.list', {})
+      }
+    }
+
+    async function refreshSessionsListForUnknownRoots() {
+      if (stopped || !connected || !bootstrapped) return
+      if (sessionsListInFlight) {
+        sessionsListPending = true
+        return
+      }
+      sessionsListInFlight = true
+      try {
+        const listRes = await fetchSessionsList()
+        if (stopped || !connected || !bootstrapped) return
+        const rows = Array.isArray(listRes?.sessions) ? listRes.sessions : []
+        for (const row of rows) {
+          if (text(row?.key)) knownSessions.set(row.key, row)
+        }
+        await reconcileTrackedSessions({ isBootstrap: false, allowSessionsRefresh: false })
+      } catch {
+        // Best-effort metadata backfill when sessions.list is unavailable.
+      } finally {
+        sessionsListInFlight = false
+        if (sessionsListPending && !stopped && connected && bootstrapped) {
+          sessionsListPending = false
+          void refreshSessionsListForUnknownRoots()
+        }
+      }
+    }
+
+    async function reconcileTrackedSessions({ isBootstrap = false, occurredAt, allowSessionsRefresh = true } = {}) {
       activeRootBindings = computeActiveRootBindings()
 
+      let hasUnknownRoot = false
       // Ensure all active root TUI sessions exist
       for (const rootKey of activeRootBindings.keys()) {
-        upsertTrackedSession(rootKey, knownSessions.get(rootKey), { emitStart: !isBootstrap })
+        if (!knownSessions.has(rootKey)) hasUnknownRoot = true
+        upsertTrackedSession(rootKey, knownSessions.get(rootKey), { emitStart: !isBootstrap, occurredAt })
       }
 
       // Ensure subagents whose parent belongs to an active root TUI session are tracked
@@ -945,7 +1001,7 @@ export async function watchOpenClawGateway({
         const parentKey = sessionRow?.spawnedBy ?? sessionRow?.parentSessionKey
         if (!parentKey) continue
         if (findRootAncestor(parentKey)) {
-          upsertTrackedSession(key, sessionRow, { parentKey, emitStart: !isBootstrap })
+          upsertTrackedSession(key, sessionRow, { parentKey, emitStart: !isBootstrap, occurredAt })
         }
       }
 
@@ -967,6 +1023,10 @@ export async function watchOpenClawGateway({
 
       await refreshProcessBindings({ emitChanges: !isBootstrap })
       scheduleProcessRefresh()
+
+      if (!isBootstrap && allowSessionsRefresh && hasUnknownRoot && bootstrapped && connected) {
+        void refreshSessionsListForUnknownRoots()
+      }
     }
 
     function sendRequest(method, params = {}) {
@@ -1001,10 +1061,11 @@ export async function watchOpenClawGateway({
       if (approvalsById.has(idKey)) return
 
       const blocker_id = scopedId('approval:', idKey, 128)
+      const cleanTool = text(toolName)
       const blocker = {
         blocker_id,
         kind: 'permission_approval',
-        ...(text(toolName, 128) ? { tool_name: text(toolName, 128) } : {}),
+        ...(cleanTool ? { tool_name: cleanTool } : {}),
       }
       row.blockers.set(blocker_id, blocker)
 
@@ -1060,6 +1121,33 @@ export async function watchOpenClawGateway({
       return upsertTrackedSession(sessionKey, payload, { parentKey, emitStart: true })
     }
 
+    function finishTurn(row, runId, outcome, errorInfo) {
+      if (runId && row.terminalRunId === runId) return
+      clearApprovalsForRun(row, runId, 'dismissed')
+      row.terminalRunId = runId
+      row.compacting = false
+      row.runId = undefined
+
+      if (outcome === 'ended') {
+        row.state = 'finished'
+        row.reason = 'turn_completed'
+        const framePayload = { skip_classifier: true, metadata: cleanOpenClawMetadata(row.metadata) }
+        if (runId) framePayload.turn_id = runId
+        emit(row, 'turn.ended', framePayload)
+      } else if (outcome === 'interrupted') {
+        row.state = 'idle'
+        row.reason = 'user_interrupted'
+        const framePayload = {}
+        if (runId) framePayload.turn_id = runId
+        emit(row, 'turn.interrupted', framePayload)
+      } else if (outcome === 'error') {
+        const kind = classifyOpenClawErrorKind(errorInfo?.error, errorInfo?.errorKind)
+        row.state = 'error'
+        row.reason = kind
+        emit(row, 'error.occurred', { kind })
+      }
+    }
+
     function handleAgentEvent(payload) {
       if (!payload || typeof payload !== 'object') return
       if (payload.isHeartbeat === true) return
@@ -1102,54 +1190,28 @@ export async function watchOpenClawGateway({
           row.compacting = false
           row.state = 'working'
           row.reason = 'running'
-          const framePayload = { metadata: cleanMetadata(row.metadata) }
+          const framePayload = { metadata: cleanOpenClawMetadata(row.metadata) }
           if (runId) framePayload.turn_id = runId
           if (row.process) framePayload.process = { ...row.process }
           emit(row, 'turn.started', framePayload)
         } else if (phase === 'end') {
-          if (runId && row.terminalRunId === runId) return
-          clearApprovalsForRun(row, runId, 'dismissed')
-          row.terminalRunId = runId
-          row.compacting = false
-          row.runId = undefined
-          row.state = 'finished'
-          row.reason = 'turn_completed'
-          const framePayload = { skip_classifier: true, metadata: cleanMetadata(row.metadata) }
-          if (runId) framePayload.turn_id = runId
-          emit(row, 'turn.ended', framePayload)
+          finishTurn(row, runId, 'ended')
         } else if (phase === 'aborted') {
-          if (runId && row.terminalRunId === runId) return
-          clearApprovalsForRun(row, runId, 'dismissed')
-          row.terminalRunId = runId
-          row.compacting = false
-          row.runId = undefined
-          row.state = 'idle'
-          row.reason = 'user_interrupted'
-          const framePayload = {}
-          if (runId) framePayload.turn_id = runId
-          emit(row, 'turn.interrupted', framePayload)
+          finishTurn(row, runId, 'interrupted')
         } else if (phase === 'error') {
-          if (runId && row.terminalRunId === runId) return
-          clearApprovalsForRun(row, runId, 'dismissed')
-          row.terminalRunId = runId
-          row.compacting = false
-          row.runId = undefined
-          const kind = classifyErrorKind(data.error ?? data.message, data.errorKind)
-          row.state = 'error'
-          row.reason = kind
-          emit(row, 'error.occurred', { kind })
+          finishTurn(row, runId, 'error', { error: data.error ?? data.message, errorKind: data.errorKind })
         }
         return
       }
 
       if (stream === 'tool') {
-        const toolName = text(data.name ?? data.toolName, 128)
+        const toolName = text(data.name ?? data.toolName)
         if (row.state !== 'working' && row.blockers.size === 0) {
           row.runId = runId ?? row.runId
           row.terminalRunId = undefined
           row.state = 'working'
           row.reason = 'running'
-          const startPayload = { metadata: cleanMetadata(row.metadata) }
+          const startPayload = { metadata: cleanOpenClawMetadata(row.metadata) }
           if (row.runId) startPayload.turn_id = row.runId
           emit(row, 'turn.started', startPayload)
         }
@@ -1177,14 +1239,7 @@ export async function watchOpenClawGateway({
       }
 
       if (stream === 'error') {
-        clearApprovalsForRun(row, runId, 'dismissed')
-        row.terminalRunId = runId
-        row.compacting = false
-        row.runId = undefined
-        const kind = classifyErrorKind(data.error ?? data.message, data.errorKind)
-        row.state = 'error'
-        row.reason = kind
-        emit(row, 'error.occurred', { kind })
+        finishTurn(row, runId, 'error', { error: data.error ?? data.message, errorKind: data.errorKind })
       }
     }
 
@@ -1205,7 +1260,7 @@ export async function watchOpenClawGateway({
           row.terminalRunId = undefined
           row.state = 'working'
           row.reason = 'running'
-          const startPayload = { metadata: cleanMetadata(row.metadata) }
+          const startPayload = { metadata: cleanOpenClawMetadata(row.metadata) }
           if (row.runId) startPayload.turn_id = row.runId
           if (row.process) startPayload.process = { ...row.process }
           emit(row, 'turn.started', startPayload)
@@ -1216,43 +1271,20 @@ export async function watchOpenClawGateway({
       }
 
       if (chatState === 'final') {
-        if (runId && row.terminalRunId === runId) return
-        clearApprovalsForRun(row, runId, 'dismissed')
-        row.terminalRunId = runId
-        row.compacting = false
-        row.runId = undefined
-        row.state = 'finished'
-        row.reason = 'turn_completed'
-        const endPayload = { skip_classifier: true, metadata: cleanMetadata(row.metadata) }
-        if (runId) endPayload.turn_id = runId
-        emit(row, 'turn.ended', endPayload)
+        finishTurn(row, runId, 'ended')
         return
       }
 
       if (chatState === 'aborted') {
-        if (runId && row.terminalRunId === runId) return
-        clearApprovalsForRun(row, runId, 'dismissed')
-        row.terminalRunId = runId
-        row.compacting = false
-        row.runId = undefined
-        row.state = 'idle'
-        row.reason = 'user_interrupted'
-        const intPayload = {}
-        if (runId) intPayload.turn_id = runId
-        emit(row, 'turn.interrupted', intPayload)
+        finishTurn(row, runId, 'interrupted')
         return
       }
 
       if (chatState === 'error') {
-        if (runId && row.terminalRunId === runId) return
-        clearApprovalsForRun(row, runId, 'dismissed')
-        row.terminalRunId = runId
-        row.compacting = false
-        row.runId = undefined
-        const kind = classifyErrorKind(payload.errorMessage ?? payload.errorDetail, payload.errorKind)
-        row.state = 'error'
-        row.reason = kind
-        emit(row, 'error.occurred', { kind })
+        finishTurn(row, runId, 'error', {
+          error: payload.errorMessage ?? payload.errorDetail,
+          errorKind: payload.errorKind,
+        })
       }
     }
 
@@ -1264,13 +1296,17 @@ export async function watchOpenClawGateway({
 
       const existing = tracked.get(session.key)
       if (existing) {
-        Object.assign(existing.metadata, extractRowMetadata(session))
+        const metaChanged = mergeRowMetadata(existing, extractRowMetadata(session))
         if (session.deleted === true || session.status === 'killed') {
           if (existing.parentKey) {
             clearApprovalsForRun(existing, undefined, 'dismissed')
             tracked.delete(session.key)
             emit(existing, 'instance.ended', { reason: session.deleted ? 'cancelled' : 'exited' })
           }
+          return
+        }
+        if (metaChanged && bootstrapped) {
+          emit(existing, 'state.snapshot', buildSnapshot(existing).payload)
         }
         return
       }
@@ -1286,7 +1322,16 @@ export async function watchOpenClawGateway({
     async function bootstrapAfterHello(helloPayload) {
       await clearGatewayStatus(resolvedHome)
 
+      // Rebuild cleanly on every connect/reconnect so stale rows, approvals, or states never leak across restarts.
+      clearAllApprovalTimers()
+      tracked.clear()
+      runToSession.clear()
+      knownSessions.clear()
+      sessionsListInFlight = false
+      sessionsListPending = false
+
       connected = true
+      pairingPaused = false
       reconnectDelay = reconnectMinMs
       if (typeof helloPayload?.auth?.deviceToken === 'string' && helloPayload.auth.deviceToken.trim()) {
         deviceToken = helloPayload.auth.deviceToken
@@ -1300,21 +1345,13 @@ export async function watchOpenClawGateway({
 
       const methods = new Set(Array.isArray(helloPayload?.features?.methods) ? helloPayload.features.methods : [])
 
+      // ADR-0006 Cutover Rule 1: capture bootstrap timestamp BEFORE querying sessions.list.
+      const bootstrapAt = nowIso()
+
       // 1. Read-only bootstrap sessions.list
       try {
-        let listRes
-        try {
-          listRes = await sendRequest('sessions.list', {
-            includeDerivedTitles: true,
-            excludeCron: true,
-            excludeDock: true,
-          })
-        } catch {
-          if (stopped || !connected) return
-          listRes = await sendRequest('sessions.list', {})
-        }
+        const listRes = await fetchSessionsList()
         if (stopped || !connected) return
-        knownSessions.clear()
         const rows = Array.isArray(listRes?.sessions) ? listRes.sessions : []
         for (const row of rows) {
           if (text(row?.key)) knownSessions.set(row.key, row)
@@ -1324,7 +1361,7 @@ export async function watchOpenClawGateway({
       }
 
       if (stopped || !connected) return
-      await reconcileTrackedSessions({ isBootstrap: true })
+      await reconcileTrackedSessions({ isBootstrap: true, occurredAt: bootstrapAt })
 
       // 2. Read-only pending approval bootstrap when advertised
       const approvalMethods = []
@@ -1356,9 +1393,14 @@ export async function watchOpenClawGateway({
       }
 
       if (stopped || !connected) return
+      const syncReason = hasBootstrappedOnce ? 'reconnect' : 'bootstrap'
+      hasBootstrappedOnce = true
       bootstrapped = true
-      const conn = ensureUdsChannel()
-      conn?.sync(undefined, 'full', 'bootstrap')
+      const alreadyOpen = Boolean(udsChannel)
+      const conn = ensureUdsChannel(syncReason)
+      if (alreadyOpen) {
+        conn?.sync(undefined, 'full', syncReason)
+      }
     }
 
     function scheduleReconnect(delayMs) {
@@ -1374,26 +1416,46 @@ export async function watchOpenClawGateway({
       if (stopped) return
       if (typeof WebSocketCtor !== 'function') return
 
+      attachConfigDirWatcher()
+
       let connConfig
       try {
         connConfig = await resolveLocalGatewayConnection({ homeDir: resolvedHome, env, gatewayUrl })
       } catch {
         connConfig = null
       }
-      if (stopped || !connConfig) return
+      if (stopped) return
+      if (!connConfig) {
+        // Recover automatically via backoff + config watcher if openclaw.json was mid-save or toggled mode.
+        const delayMs = reconnectDelay
+        reconnectDelay = Math.min(reconnectMaxMs, reconnectDelay * 2)
+        scheduleReconnect(delayMs)
+        return
+      }
 
       const socket = new WebSocketCtor(connConfig.url)
       ws = socket
       let handshakeSent = false
-      let pairingPaused = false
+      pairingPaused = false
 
       const handleDisconnect = () => {
         if (ws === socket) ws = null
         connected = false
         bootstrapped = false
+        ++processRefreshGen
+        sessionsListInFlight = false
+        sessionsListPending = false
         tickTimer = clearTimer(tickTimer)
         processTimer = clearTimer(processTimer)
         rejectAllPending(new Error('Gateway WebSocket closed'))
+        // Immediately stop UDS heartbeating & clear stale Gateway state so disconnected sessions never become zombies.
+        closeUdsChannel()
+        clearAllApprovalTimers()
+        tracked.clear()
+        runToSession.clear()
+        knownSessions.clear()
+        latestPresence = []
+        activeRootBindings = new Map()
         if (stopped) return
         if (pairingPaused) {
           scheduleReconnect(pairingRetryMs)
@@ -1447,10 +1509,10 @@ export async function watchOpenClawGateway({
           const platform = process.platform.toLowerCase()
           const signature = signDeviceChallenge({
             device: identity.device,
-            clientId: OPENCLAW_GATEWAY_CLIENT_ID,
-            clientMode: OPENCLAW_GATEWAY_CLIENT_MODE,
-            role: OPENCLAW_GATEWAY_ROLE,
-            scopes: OPENCLAW_GATEWAY_SCOPES,
+            clientId: OPENCLAW_GATEWAY_CLIENT_PROFILE.clientId,
+            clientMode: OPENCLAW_GATEWAY_CLIENT_PROFILE.clientMode,
+            role: OPENCLAW_GATEWAY_CLIENT_PROFILE.role,
+            scopes: OPENCLAW_GATEWAY_CLIENT_PROFILE.scopes,
             signedAt: ts,
             token: tokenForSig,
             nonce,
@@ -1462,14 +1524,14 @@ export async function watchOpenClawGateway({
             minProtocol: 3,
             maxProtocol: 4,
             client: {
-              id: OPENCLAW_GATEWAY_CLIENT_ID,
+              id: OPENCLAW_GATEWAY_CLIENT_PROFILE.clientId,
               displayName: 'agent-monitor',
               version: '1.0.0',
               platform,
-              mode: OPENCLAW_GATEWAY_CLIENT_MODE,
+              mode: OPENCLAW_GATEWAY_CLIENT_PROFILE.clientMode,
             },
-            role: OPENCLAW_GATEWAY_ROLE,
-            scopes: [...OPENCLAW_GATEWAY_SCOPES],
+            role: OPENCLAW_GATEWAY_CLIENT_PROFILE.role,
+            scopes: [...OPENCLAW_GATEWAY_CLIENT_PROFILE.scopes],
             caps: ['tool-events'],
             commands: [],
             permissions: {},
@@ -1570,7 +1632,9 @@ export async function watchOpenClawGateway({
         if (stopped) return
         stopped = true
         connected = false
+        ++processRefreshGen
         deviceToken = undefined
+        closeConfigDirWatcher()
         reconnectTimer = clearTimer(reconnectTimer)
         processTimer = clearTimer(processTimer)
         tickTimer = clearTimer(tickTimer)

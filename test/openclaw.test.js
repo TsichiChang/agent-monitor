@@ -474,3 +474,73 @@ test('OpenClaw plugin streams schema-valid snapshots end-to-end through serve() 
   assert.equal(finishedSnap.sessions.find(row => row.session_id === 'openclaw:' + key).root_reason, 'turn_completed')
   assert.doesNotMatch(JSON.stringify(snapshots), /PRIVATE_PROMPT/)
 })
+
+test('OpenClaw plugin UTF-8 truncates oversized title, model, and tool_name with truncated=true instead of dropping them (H3)', async t => {
+  const h = await setupPluginHarness(t)
+  const key = 'agent:main:oversized'
+  const longTitle = '标题'.repeat(200) // 1200 UTF-8 bytes (> 512)
+  const longModel = 'm'.repeat(200)    // > 128 bytes
+  const longTool = '工具_' + 'x'.repeat(200) // > 128 bytes
+
+  h.api.emit('session_start', {
+    sessionId: 's-over',
+    sessionKey: key,
+    title: longTitle,
+    provider: 'anthropic',
+    model: longModel,
+  }, {
+    sessionId: 's-over',
+    sessionKey: key,
+    modelProviderId: 'anthropic',
+    modelId: longModel,
+  })
+  h.api.emit('before_agent_run', { prompt: 'hi', messages: [] }, { sessionId: 's-over', sessionKey: key, runId: 'run-over' })
+  h.api.emit('before_tool_call', { toolName: longTool, runId: 'run-over' }, { sessionId: 's-over', sessionKey: key, toolName: longTool })
+
+  await t.waitFor(() => {
+    assert.ok(h.frames.some(f => f.type === 'turn.activity' && f.instance_id === 'openclaw:' + key))
+  })
+
+  const started = h.frames.find(f => f.type === 'instance.started' && f.instance_id === 'openclaw:' + key)
+  assert.ok(started)
+  assert.equal(started.truncated, true, 'Oversized title/model must be UTF-8 truncated with truncated=true')
+  assert.ok(started.payload.metadata.title?.endsWith('…'))
+  assert.ok(Buffer.byteLength(started.payload.metadata.title) <= 512)
+  assert.ok(started.payload.metadata.model?.endsWith('…'))
+  assert.ok(Buffer.byteLength(started.payload.metadata.model) <= 128)
+
+  const activity = h.frames.find(f => f.type === 'turn.activity' && f.instance_id === 'openclaw:' + key)
+  assert.ok(activity)
+  assert.equal(activity.truncated, true, 'Oversized tool_name must be UTF-8 truncated with truncated=true')
+  assert.ok(activity.payload.tool_name?.endsWith('…'))
+  assert.ok(Buffer.byteLength(activity.payload.tool_name) <= 128)
+})
+
+test('OpenClaw plugin session_end recursively ends active child subagents and closes channel on shutdown (F10)', async t => {
+  const h = await setupPluginHarness(t)
+  const rootKey = 'agent:main:root-shutdown'
+  const childKey = 'agent:main:subagent:child-1'
+  const grandChildKey = 'agent:main:subagent:grandchild-1'
+
+  h.api.emit('session_start', { sessionId: 'root-s', sessionKey: rootKey }, { sessionId: 'root-s', sessionKey: rootKey })
+  h.api.emit('subagent_spawned', { childSessionKey: childKey, runId: 'r-c1' }, { requesterSessionKey: rootKey })
+  h.api.emit('subagent_spawned', { childSessionKey: grandChildKey, runId: 'r-gc1' }, { requesterSessionKey: childKey })
+
+  await t.waitFor(() => {
+    assert.equal(h.sessionRow(rootKey)?.instances.length, 3)
+  })
+
+  // Root exits via shutdown while child & grandchild are still running
+  h.api.emit('session_end', { sessionId: 'root-s', sessionKey: rootKey, reason: 'shutdown' }, { sessionId: 'root-s', sessionKey: rootKey })
+
+  await t.waitFor(() => {
+    assert.equal(h.frames.at(-1)?.type, 'adapter.bye', 'Channel must close with adapter.bye once children and root are ended')
+  })
+
+  const endedIds = h.frames.filter(f => f.type === 'instance.ended').map(f => f.instance_id)
+  assert.ok(endedIds.includes('openclaw:' + grandChildKey), 'Grandchild subagent must emit instance.ended')
+  assert.ok(endedIds.includes('openclaw:' + childKey), 'Child subagent must emit instance.ended')
+  assert.ok(endedIds.includes('openclaw:' + rootKey), 'Root session must emit instance.ended')
+  const row = h.sessionRow(rootKey)
+  assert.ok(row.instances.every(i => i.lifecycle === 'ended'))
+})

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
@@ -593,4 +593,113 @@ test('OpenClaw gateway-observer handles partial upgrade, symlink/conflict guards
   await applyPlan(symPlan)
   assert.equal(await readFile(external, 'utf8'), '{"secret":"SECRET_OBS_SYMLINK"}')
   assert.doesNotMatch(JSON.stringify(symPlan), /SECRET_OBS_SYMLINK/)
+})
+
+async function collectFilesRecursive(dir) {
+  let entries
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch (error) {
+    if (error.code === 'ENOENT') return []
+    throw error
+  }
+  const files = []
+  for (const entry of entries) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      files.push(...await collectFilesRecursive(full))
+    } else {
+      files.push(full)
+    }
+  }
+  return files
+}
+
+test('OpenClaw uninstall never archives gateway-observer Ed25519 private key in backups (F4)', async t => {
+  const validators = await compileSetupRpcValidators()
+  const original = `{ gateway: { mode: 'local', port: 18789 } }\n`
+  const { homeDir, ctx, observerFile, statusFile, file } = await fixture(t, original)
+
+  const rpcBase = {
+    homeDir,
+    repoDir: ctx.repoDir,
+    nodePath: process.execPath,
+    pathEnv: '',
+    isolateEnv: true,
+    harnesses: ['openclaw'],
+  }
+
+  const setupRes = await executeSetupRpc({ ...rpcBase, action: 'apply-setup' })
+  assert.equal(validators.apply(setupRes), true, JSON.stringify(validators.apply.errors))
+  await writeFile(statusFile, JSON.stringify({ schemaVersion: 1, status: 'pairing_required', requestId: 'req-1' }), { mode: 0o600 })
+
+  const unRes = await executeSetupRpc({ ...rpcBase, action: 'apply-uninstall' })
+  assert.equal(validators.apply(unRes), true, JSON.stringify(validators.apply.errors))
+
+  // openclaw.json was restored (and backed up); gateway-observer.json was deleted WITHOUT any backup copy!
+  assert.equal(await readFile(file, 'utf8'), original)
+  await assert.rejects(stat(observerFile), { code: 'ENOENT' })
+  await assert.rejects(stat(statusFile), { code: 'ENOENT' })
+  assert.equal(unRes.applied.backups.some(b => b.sourcePath === observerFile), false, 'gateway-observer.json must not be listed in backups')
+
+  const backupFiles = await collectFilesRecursive(join(homeDir, '.agent-monitor', 'backups'))
+  assert.equal(backupFiles.some(p => p.endsWith('gateway-observer.json')), false, 'Zero backup copies of gateway-observer.json may exist')
+  for (const backupPath of backupFiles) {
+    const content = await readFile(backupPath, 'utf8')
+    assert.doesNotMatch(content, /BEGIN PRIVATE KEY/, `Ed25519 private key must never appear in backup ${backupPath}`)
+  }
+})
+
+test('OpenClaw uninstall still removes healthy gateway-observer.json and status when openclaw.json is invalid_config or conflict (F4)', async t => {
+  const validators = await compileSetupRpcValidators()
+
+  for (const scenario of [
+    {
+      name: 'invalid_config',
+      brokenConfig: '{ gateway: { auth: { token: "SECRET_BROKEN" } /* unterminated',
+      expectedConfigStatus: 'invalid_config',
+    },
+    {
+      name: 'conflict',
+      brokenConfig: '{ plugins: { load: { paths: ["/other/src/adapters/openclaw-plugin"] } } }\n',
+      expectedConfigStatus: 'conflict',
+    },
+  ]) {
+    const { homeDir, ctx, file, observerFile, statusFile } = await fixture(t)
+    const rpcBase = {
+      homeDir,
+      repoDir: ctx.repoDir,
+      nodePath: process.execPath,
+      pathEnv: '',
+      isolateEnv: true,
+      harnesses: ['openclaw'],
+    }
+
+    // Install cleanly first so gateway-observer.json is managed
+    await executeSetupRpc({ ...rpcBase, action: 'apply-setup' })
+    await writeFile(statusFile, JSON.stringify({ schemaVersion: 1, status: 'pairing_required', requestId: 'req-2' }), { mode: 0o600 })
+
+    // Corrupt or conflict openclaw.json after install
+    await writeFile(file, scenario.brokenConfig, { mode: 0o600 })
+
+    const unPlan = await executeSetupRpc({ ...rpcBase, action: 'plan-uninstall' })
+    assert.equal(validators.plan(unPlan), true, `${scenario.name} plan: ${JSON.stringify(validators.plan.errors)}`)
+    assert.equal(unPlan.hasChanges, true, `${scenario.name}: uninstall plan must still delete gateway-observer.json`)
+    assert.equal(unPlan.needsBackup, false, `${scenario.name}: deleting only gateway-observer.json needs zero backups`)
+    const cfgFile = unPlan.files.find(f => f.role === 'config')
+    const obsFile = unPlan.files.find(f => f.role === 'gateway-observer')
+    assert.equal(cfgFile?.action, 'skip', `${scenario.name}: openclaw.json must be skipped`)
+    assert.equal(cfgFile?.status, scenario.expectedConfigStatus)
+    assert.equal(obsFile?.action, 'delete', `${scenario.name}: gateway-observer.json must still be deleted`)
+
+    const applied = await executeSetupRpc({ ...rpcBase, action: 'apply-uninstall' })
+    assert.equal(validators.apply(applied), true, `${scenario.name} apply: ${JSON.stringify(validators.apply.errors)}`)
+    assert.equal(await readFile(file, 'utf8'), scenario.brokenConfig, `${scenario.name}: openclaw.json must remain untouched`)
+    await assert.rejects(stat(observerFile), { code: 'ENOENT' })
+    await assert.rejects(stat(statusFile), { code: 'ENOENT' })
+    await assert.rejects(stat(dirname(observerFile)), { code: 'ENOENT' })
+
+    const backupFiles = await collectFilesRecursive(join(homeDir, '.agent-monitor', 'backups'))
+    assert.equal(backupFiles.length, 0, `${scenario.name}: zero backups (and zero private keys) created`)
+  }
 })

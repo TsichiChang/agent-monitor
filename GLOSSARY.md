@@ -7,7 +7,7 @@
 ### Core Concepts
 
 **Harness**:
-被观测的 AI Agent 工具或运行形态（如 `claude`、`codex`、`agy`、`pi`、`dsh`、`dsh-desktop` 和 `hermes` 等），本身独立运行且不由协议托管。
+被观测的 AI Agent 工具或运行形态（如 `claude`、`codex`、`agy`、`pi`、`dsh`、`dsh-desktop`、`openclaw` 和 `hermes` 等），本身独立运行且不由协议托管。
 _Avoid_: CLI, runtime, backend, agent tool
 
 **Agent Instance**:

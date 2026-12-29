@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import random
 import re
 import select
 import socket
@@ -23,10 +24,12 @@ DEFAULT_BLIND_SPOTS = ("approval_state",)
 
 MAX_FRAME_BYTES = 64 * 1024
 MAX_QUEUE_ITEMS = 256
+MAX_QUEUE_BYTES = 1024 * 1024
 DEFAULT_HEARTBEAT_MS = 10000
-MIN_RETRY_DELAY_S = 0.15
+MIN_RETRY_DELAY_S = 0.25
 MAX_RETRY_DELAY_S = 5.0
-SOCKET_IO_TIMEOUT_S = 0.25
+STALL_TIMEOUT_S = 2.0
+CLOSE_FLUSH_TIMEOUT_S = 0.05
 CLOSE_JOIN_TIMEOUT_S = 0.5
 
 ELLIPSIS = "\u2026"
@@ -76,14 +79,16 @@ def _truncate_utf8(value, max_bytes):
 
 def _clean_text(value, max_bytes=512, redact=True):
     if not isinstance(value, str):
-        return None
+        return None, False
     stripped = value.strip()
     if not stripped:
-        return None
+        return None, False
     if redact:
         stripped = _redact_secrets(stripped)
-    truncated, _ = _truncate_utf8(stripped, max_bytes)
-    return truncated if truncated.strip() else None
+    truncated, was_truncated = _truncate_utf8(stripped, max_bytes)
+    if not truncated.strip():
+        return None, False
+    return truncated, was_truncated
 
 
 def _clean_opaque_id(value, max_bytes=128):
@@ -211,6 +216,9 @@ def _is_interactive_process(ctx, env=None, argv=None):
 
     if role_norm == "tui":
         return True
+    # Hermes interactive TUI clients attached to a local session may set HERMES_GATEWAY_SESSION=1
+    # without a direct TTY; actual daemon processes (_HERMES_GATEWAY=1 or gateway/serve/worker roles)
+    # have already been excluded above.
     if mapping.get("HERMES_GATEWAY_SESSION") == "1":
         return True
 
@@ -252,13 +260,13 @@ def _get_process_fingerprint():
 
 
 def _safe_cwd(kwargs):
-    cwd = _clean_text(kwargs.get("cwd"), max_bytes=1024, redact=False)
+    cwd, truncated = _clean_text(kwargs.get("cwd"), max_bytes=1024, redact=False)
     if cwd:
-        return cwd
+        return cwd, truncated
     try:
         return _clean_text(os.getcwd(), max_bytes=1024, redact=False)
     except Exception:
-        return None
+        return None, False
 
 
 def _classify_error_kind(kwargs):
@@ -286,14 +294,16 @@ class _SessionRow:
         "turn_id",
         "process",
         "metadata",
+        "truncated_meta_keys",
         "topology",
+        "topology_truncated",
         "blockers",
         "active_tool_calls",
         "is_subagent",
         "parent_instance_id",
     )
 
-    def __init__(self, session_id, instance_id, process=None, metadata=None, topology=None, is_subagent=False, parent_instance_id=None):
+    def __init__(self, session_id, instance_id, process=None, metadata=None, topology=None, is_subagent=False, parent_instance_id=None, truncated_meta_keys=None, topology_truncated=False):
         self.session_id = session_id
         self.instance_id = instance_id
         self.state = "idle"
@@ -303,11 +313,17 @@ class _SessionRow:
         self.turn_id = None
         self.process = process
         self.metadata = dict(metadata) if metadata else {}
+        self.truncated_meta_keys = set(truncated_meta_keys) if truncated_meta_keys else set()
         self.topology = dict(topology) if topology else None
+        self.topology_truncated = bool(topology_truncated)
         self.blockers = {}
         self.active_tool_calls = set()
         self.is_subagent = is_subagent
         self.parent_instance_id = parent_instance_id
+
+    def has_truncated_metadata(self, keys=None):
+        target_keys = self.metadata.keys() if keys is None else keys
+        return any(k in self.truncated_meta_keys for k in target_keys)
 
     def to_snapshot(self):
         pending = list(self.blockers.values())
@@ -324,33 +340,51 @@ class _SessionRow:
             payload["metadata"] = dict(self.metadata)
         if self.topology:
             payload["topology"] = dict(self.topology)
-        return {
+        msg = {
             "type": "state.snapshot",
             "instance_id": self.instance_id,
             "occurred_at": self.occurred_at,
             "payload": payload,
         }
+        if self.topology_truncated or self.has_truncated_metadata():
+            msg["truncated"] = True
+        return msg
 
 
 class _PersistentUdsClient:
-    """Non-blocking background UDS NDJSON writer speaking Agent Monitor v1."""
+    """Non-blocking background UDS NDJSON writer speaking Agent Monitor v1 (ADR-0004)."""
 
-    def __init__(self, socket_path, snapshot_provider, heartbeat_ms=DEFAULT_HEARTBEAT_MS):
+    def __init__(self, socket_path, snapshot_provider, heartbeat_ms=DEFAULT_HEARTBEAT_MS, initial_snapshots=None):
         self._socket_path = socket_path
         self._snapshot_provider = snapshot_provider
         self._heartbeat_ms = max(1000, int(heartbeat_ms))
         self._adapter_id = "{}-{}-{}".format(HARNESS_ID, os.getpid(), uuid.uuid4().hex[:8])
         self._adapter_epoch = str(uuid.uuid4())
         self._lock = threading.Lock()
-        self._queue = deque()
+        self._queue = deque()  # tuples of (raw_bytes, size, is_semantic_event, replaceable_id)
+        self._queued_bytes = 0
         self._dropped_count = 0
+        self._dropped_since_drain = False
+        self._connected = False
         self._closing = False
         self._seq = 0
         self._first_connect = True
+        self._initial_sock = None
 
         self._wake_r, self._wake_w = socket.socketpair()
         self._wake_r.setblocking(False)
         self._wake_w.setblocking(False)
+
+        # Attempt immediate non-blocking connect so synchronous startup hooks queue directly
+        # after bootstrap sync; if monitor is offline, fail immediately without blocking host.
+        snapshots = list(initial_snapshots) if initial_snapshots is not None else (self._snapshot_provider() or [])
+        initial_sock = self._open_nonblocking_socket()
+        if initial_sock is not None:
+            with self._lock:
+                self._connected = True
+                self._first_connect = False
+                self._initial_sock = initial_sock
+                self._enqueue_hello_and_sync_locked("bootstrap", snapshots)
 
         self._thread = threading.Thread(
             target=self._run,
@@ -358,6 +392,23 @@ class _PersistentUdsClient:
             daemon=True,
         )
         self._thread.start()
+
+    @staticmethod
+    def _jittered_delay(delay_s):
+        return delay_s * random.uniform(0.8, 1.2)
+
+    def _open_nonblocking_socket(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.setblocking(False)
+        try:
+            sock.connect(self._socket_path)
+            return sock
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            return None
 
     def _wake(self):
         try:
@@ -374,12 +425,10 @@ class _PersistentUdsClient:
 
     def send(self, message):
         with self._lock:
-            if self._closing:
+            if self._closing or not self._connected:
+                # ADR-0004: while disconnected, drop stale process events; _active remains authoritative.
                 return
-            if len(self._queue) >= MAX_QUEUE_ITEMS:
-                self._queue.popleft()
-                self._dropped_count += 1
-            self._queue.append(message)
+            self._enqueue_locked(message)
         self._wake()
 
     def close(self):
@@ -398,7 +447,7 @@ class _PersistentUdsClient:
             except Exception:
                 pass
 
-    def _encode_frame(self, message):
+    def _encode_frame_locked(self, message):
         self._seq += 1
         msg_type = message["type"]
         frame = {
@@ -417,6 +466,8 @@ class _PersistentUdsClient:
             if not instance_id:
                 return None
             frame["instance_id"] = instance_id
+        if message.get("truncated"):
+            frame["truncated"] = True
         try:
             raw = (json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         except Exception:
@@ -425,103 +476,168 @@ class _PersistentUdsClient:
             return None
         return raw
 
-    def _write_message(self, sock, message):
-        raw = self._encode_frame(message)
+    def _evict_at_locked(self, index):
+        items = list(self._queue)
+        victim = items.pop(index)
+        self._queue = deque(items)
+        self._queued_bytes -= victim[1]
+        self._dropped_count += 1
+        self._dropped_since_drain = True
+
+    def _enqueue_locked(self, message, bypass_bounds=False):
+        raw = self._encode_frame_locked(message)
         if raw is None:
-            return True
-        sock.sendall(raw)
+            return False
+        size = len(raw)
+        msg_type = message["type"]
+        payload = message.get("payload") or {}
+        is_snapshot = msg_type == "state.snapshot"
+        replaceable_id = message.get("instance_id") if (is_snapshot and not payload.get("sync_id")) else None
+        is_semantic_event = (not is_snapshot) and (not msg_type.startswith("adapter."))
+
+        if not bypass_bounds:
+            if replaceable_id is not None:
+                for idx, entry in enumerate(self._queue):
+                    if entry[3] == replaceable_id:
+                        self._evict_at_locked(idx)
+                        break
+
+            while len(self._queue) >= MAX_QUEUE_ITEMS or (self._queued_bytes + size) > MAX_QUEUE_BYTES:
+                victim_idx = -1
+                for idx, entry in enumerate(self._queue):
+                    if entry[2]:  # Prefer evicting oldest ordinary semantic event first
+                        victim_idx = idx
+                        break
+                if victim_idx < 0 and not is_semantic_event:
+                    for idx, entry in enumerate(self._queue):
+                        if entry[3] is not None:  # Fallback: standalone replaceable snapshot
+                            victim_idx = idx
+                            break
+                if victim_idx < 0:
+                    self._dropped_count += 1
+                    self._dropped_since_drain = True
+                    return False
+                self._evict_at_locked(victim_idx)
+
+        self._queue.append((raw, size, is_semantic_event, replaceable_id))
+        self._queued_bytes += size
         return True
 
-    def _connect_and_handshake(self):
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(SOCKET_IO_TIMEOUT_S)
-        try:
-            sock.connect(self._socket_path)
-            is_bootstrap = self._first_connect
-            self._first_connect = False
-
-            self._write_message(sock, {
-                "type": "adapter.hello",
-                "payload": {
-                    "connection_mode": "persistent",
-                    "adapter_epoch": self._adapter_epoch,
-                    "adapter_version": ADAPTER_VERSION,
-                    "pid": os.getpid(),
-                    "default_blind_spots": list(DEFAULT_BLIND_SPOTS),
-                },
-            })
-
-            reason = "bootstrap" if is_bootstrap else "reconnect"
-            if is_bootstrap:
-                snapshots = []
-            else:
-                with self._lock:
-                    self._queue.clear()
-                snapshots = self._snapshot_provider() or []
-
-            sync_id = str(uuid.uuid4())
-            self._write_message(sock, {
-                "type": "adapter.sync_start",
-                "payload": {
-                    "sync_id": sync_id,
-                    "reason": reason,
-                    "scope": "full",
-                },
-            })
-            sent_count = 0
-            for snap in snapshots:
-                if snap.get("type") != "state.snapshot":
-                    continue
-                payload = dict(snap.get("payload", {}))
-                payload["sync_id"] = sync_id
-                self._write_message(sock, {
-                    "type": "state.snapshot",
-                    "instance_id": snap.get("instance_id"),
-                    "occurred_at": snap.get("occurred_at") or _utc_now_iso(),
-                    "payload": payload,
-                })
+    def _enqueue_sync_batch_locked(self, reason, snapshots):
+        sync_id = str(uuid.uuid4())
+        if not self._enqueue_locked({
+            "type": "adapter.sync_start",
+            "payload": {
+                "sync_id": sync_id,
+                "reason": reason,
+                "scope": "full",
+            },
+        }):
+            return
+        sent_count = 0
+        for snap in snapshots:
+            if snap.get("type") != "state.snapshot":
+                continue
+            payload = dict(snap.get("payload", {}))
+            payload["sync_id"] = sync_id
+            snap_msg = {
+                "type": "state.snapshot",
+                "instance_id": snap.get("instance_id"),
+                "occurred_at": snap.get("occurred_at") or _utc_now_iso(),
+                "payload": payload,
+            }
+            if snap.get("truncated"):
+                snap_msg["truncated"] = True
+            if self._enqueue_locked(snap_msg):
                 sent_count += 1
-            self._write_message(sock, {
-                "type": "adapter.sync_end",
-                "payload": {
-                    "sync_id": sync_id,
-                    "reason": reason,
-                    "scope": "full",
-                    "snapshot_count": sent_count,
-                },
-            })
-            return sock
-        except Exception:
+        self._enqueue_locked({
+            "type": "adapter.sync_end",
+            "payload": {
+                "sync_id": sync_id,
+                "reason": reason,
+                "scope": "full",
+                "snapshot_count": sent_count,
+            },
+        })
+
+    def _enqueue_hello_and_sync_locked(self, reason, snapshots):
+        self._enqueue_locked({
+            "type": "adapter.hello",
+            "payload": {
+                "connection_mode": "persistent",
+                "adapter_epoch": self._adapter_epoch,
+                "adapter_version": ADAPTER_VERSION,
+                "pid": os.getpid(),
+                "default_blind_spots": list(DEFAULT_BLIND_SPOTS),
+            },
+        })
+        self._enqueue_sync_batch_locked(reason, snapshots)
+
+    def _flush_bye_best_effort(self, sock):
+        with self._lock:
+            bye_raw = self._encode_frame_locked({"type": "adapter.bye", "payload": {}})
+        if not bye_raw:
+            return
+        buf = bye_raw
+        deadline = time.monotonic() + CLOSE_FLUSH_TIMEOUT_S
+        while buf:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                sock.close()
+                sent = sock.send(buf)
+                if sent <= 0:
+                    break
+                buf = buf[sent:]
+            except BlockingIOError:
+                _, writable, _ = select.select([], [sock], [], remaining)
+                if not writable:
+                    break
             except Exception:
-                pass
-            return None
+                break
 
     def _run(self):
-        sock = None
+        with self._lock:
+            sock = self._initial_sock
+            self._initial_sock = None
+        partial_buf = b""
+        stall_since = None
         retry_delay = MIN_RETRY_DELAY_S
-        next_retry_at = 0.0
+        next_retry_at = 0.0 if sock is not None else time.monotonic() + self._jittered_delay(retry_delay)
         next_heartbeat_at = time.monotonic() + (self._heartbeat_ms / 1000.0)
 
         while True:
-            with self._lock:
-                closing = self._closing
-                has_pending = bool(self._queue)
-
             if sock is None:
-                if closing and not has_pending:
-                    return
+                with self._lock:
+                    if self._closing:
+                        return
                 now = time.monotonic()
                 if now >= next_retry_at:
-                    sock = self._connect_and_handshake()
-                    if sock is not None:
+                    new_sock = self._open_nonblocking_socket()
+                    if new_sock is not None:
+                        snapshots = self._snapshot_provider() or []
+                        with self._lock:
+                            if self._closing:
+                                try:
+                                    new_sock.close()
+                                except Exception:
+                                    pass
+                                return
+                            is_bootstrap = self._first_connect
+                            self._first_connect = False
+                            self._connected = True
+                            self._queue.clear()
+                            self._queued_bytes = 0
+                            self._dropped_since_drain = False
+                            reason = "bootstrap" if is_bootstrap else "reconnect"
+                            self._enqueue_hello_and_sync_locked(reason, snapshots)
+                        sock = new_sock
+                        partial_buf = b""
+                        stall_since = None
                         retry_delay = MIN_RETRY_DELAY_S
                         next_heartbeat_at = time.monotonic() + (self._heartbeat_ms / 1000.0)
                         continue
-                    if closing:
-                        return
-                    next_retry_at = time.monotonic() + retry_delay
+                    next_retry_at = time.monotonic() + self._jittered_delay(retry_delay)
                     retry_delay = min(MAX_RETRY_DELAY_S, retry_delay * 2.0)
 
                 wait_s = max(0.01, next_retry_at - time.monotonic())
@@ -532,59 +648,117 @@ class _PersistentUdsClient:
                     return
                 continue
 
-            # Connected: drain pending messages
+            # Connected: non-blocking write drain with 2s stall circuit breaker
             try:
                 while True:
-                    with self._lock:
-                        if not self._queue:
-                            break
-                        msg = self._queue.popleft()
-                    self._write_message(sock, msg)
-
-                with self._lock:
-                    closing_now = self._closing
-                    still_pending = bool(self._queue)
-                if closing_now and not still_pending:
-                    self._write_message(sock, {"type": "adapter.bye", "payload": {}})
+                    if not partial_buf:
+                        with self._lock:
+                            if not self._queue:
+                                break
+                            raw, size, _, _ = self._queue.popleft()
+                            self._queued_bytes -= size
+                        partial_buf = raw
                     try:
-                        sock.shutdown(socket.SHUT_WR)
-                    except Exception:
-                        pass
-                    sock.close()
-                    return
+                        sent = sock.send(partial_buf)
+                        if sent <= 0:
+                            raise ConnectionResetError("monitor closed connection during write")
+                        partial_buf = partial_buf[sent:]
+                        stall_since = None
+                    except BlockingIOError:
+                        now_w = time.monotonic()
+                        if stall_since is None:
+                            stall_since = now_w
+                        elif (now_w - stall_since) >= STALL_TIMEOUT_S:
+                            raise TimeoutError("monitor write stalled beyond 2s")
+                        break
+
+                if not partial_buf:
+                    with self._lock:
+                        queue_empty = not self._queue
+                        closing_now = self._closing and queue_empty
+                        needs_resync = queue_empty and self._dropped_since_drain and (not self._closing)
+                        if needs_resync:
+                            self._dropped_since_drain = False
+
+                    if needs_resync:
+                        snapshots = self._snapshot_provider() or []
+                        with self._lock:
+                            if self._connected and not self._closing:
+                                self._enqueue_sync_batch_locked("resync", snapshots)
+                        continue
+
+                    if closing_now:
+                        self._flush_bye_best_effort(sock)
+                        try:
+                            sock.shutdown(socket.SHUT_WR)
+                        except Exception:
+                            pass
+                        try:
+                            sock.close()
+                        except Exception:
+                            pass
+                        with self._lock:
+                            self._connected = False
+                        return
 
                 now = time.monotonic()
                 if now >= next_heartbeat_at:
-                    snapshots = self._snapshot_provider() or []
-                    if snapshots:
-                        with self._lock:
-                            dropped = self._dropped_count
-                            self._dropped_count = 0
-                        self._write_message(sock, {
-                            "type": "adapter.heartbeat",
-                            "payload": {
-                                "interval_ms": self._heartbeat_ms,
-                                "active_instance_count": len(snapshots),
-                                "dropped_count": dropped,
-                            },
-                        })
-                    next_heartbeat_at = time.monotonic() + (self._heartbeat_ms / 1000.0)
+                    next_heartbeat_at = now + (self._heartbeat_ms / 1000.0)
+                    if not partial_buf:
+                        snapshots = self._snapshot_provider() or []
+                        if snapshots:
+                            enqueued_hb = False
+                            with self._lock:
+                                if self._connected and not self._closing:
+                                    dropped = self._dropped_count
+                                    if self._enqueue_locked({
+                                        "type": "adapter.heartbeat",
+                                        "payload": {
+                                            "interval_ms": self._heartbeat_ms,
+                                            "active_instance_count": len(snapshots),
+                                            "dropped_count": dropped,
+                                        },
+                                    }):
+                                        self._dropped_count = 0
+                                        enqueued_hb = True
+                            if enqueued_hb:
+                                continue
 
-                wait_s = max(0.02, next_heartbeat_at - time.monotonic())
-                readable, _, _ = select.select([self._wake_r, sock], [], [], wait_s)
+                with self._lock:
+                    want_write = bool(partial_buf) or bool(self._queue)
+
+                wait_s = max(0.01, next_heartbeat_at - time.monotonic())
+                if stall_since is not None:
+                    stall_remaining = STALL_TIMEOUT_S - (time.monotonic() - stall_since)
+                    wait_s = min(wait_s, max(0.01, stall_remaining))
+
+                wlist = [sock] if want_write else []
+                readable, writable, _ = select.select([self._wake_r, sock], wlist, [], wait_s)
                 if self._wake_r in readable:
                     self._drain_wake()
                 if sock in readable:
-                    data = sock.recv(1)
-                    if not data:
-                        raise ConnectionResetError("monitor closed connection")
+                    try:
+                        data = sock.recv(1)
+                        if not data:
+                            raise ConnectionResetError("monitor closed connection")
+                    except BlockingIOError:
+                        pass
+                if stall_since is not None and (not writable) and (time.monotonic() - stall_since) >= STALL_TIMEOUT_S:
+                    raise TimeoutError("monitor write stalled beyond 2s")
             except Exception:
                 try:
                     sock.close()
                 except Exception:
                     pass
                 sock = None
-                next_retry_at = time.monotonic() + retry_delay
+                partial_buf = b""
+                stall_since = None
+                with self._lock:
+                    self._connected = False
+                    self._queue.clear()
+                    self._queued_bytes = 0
+                    self._dropped_since_drain = False
+                next_retry_at = time.monotonic() + self._jittered_delay(retry_delay)
                 retry_delay = min(MAX_RETRY_DELAY_S, retry_delay * 2.0)
 
 
@@ -599,7 +773,9 @@ class _HermesObserver:
         self._by_subagent_id = {}       # child_subagent_id -> instance_id
         self._children_by_parent = {}   # parent_instance_id -> [child_instance_id]
         self._ignored_sessions = set()
-        self._harness_version = _clean_text(getattr(ctx, "hermes_version", None), max_bytes=64, redact=False)
+        self._harness_version, self._harness_version_truncated = _clean_text(
+            getattr(ctx, "hermes_version", None), max_bytes=64, redact=False
+        )
 
     def _ensure_client_locked(self):
         if self._closed:
@@ -614,12 +790,16 @@ class _HermesObserver:
                 socket_path=socket_path,
                 snapshot_provider=self._snapshot_list,
                 heartbeat_ms=heartbeat_ms,
+                initial_snapshots=self._snapshot_list_locked(),
             )
         return self._client
 
+    def _snapshot_list_locked(self):
+        return [row.to_snapshot() for row in self._active.values() if row.lifecycle == "alive"]
+
     def _snapshot_list(self):
         with self._lock:
-            return [row.to_snapshot() for row in self._active.values() if row.lifecycle == "alive"]
+            return self._snapshot_list_locked()
 
     def _is_event_allowed_locked(self, kwargs):
         if self._closed:
@@ -654,6 +834,7 @@ class _HermesObserver:
             inst_id = self._by_session_id.get(sid)
             if inst_id and inst_id in self._active:
                 return self._active[inst_id]
+            return None
         # Fallback when an older Hermes build omits session_id on a single-session tool hook.
         roots = [row for row in self._active.values() if not row.is_subagent and row.lifecycle == "alive"]
         if len(roots) == 1:
@@ -662,41 +843,54 @@ class _HermesObserver:
 
     def _update_metadata_locked(self, row, kwargs):
         updated = {}
-        cwd = _safe_cwd(kwargs)
-        if cwd and row.metadata.get("cwd") != cwd:
-            row.metadata["cwd"] = cwd
-            updated["cwd"] = cwd
-        ws = _clean_text(kwargs.get("workspace_root"), max_bytes=1024, redact=False)
-        if ws and row.metadata.get("workspace_root") != ws:
-            row.metadata["workspace_root"] = ws
-            updated["workspace_root"] = ws
-        model = _clean_text(kwargs.get("model"), max_bytes=128, redact=False)
-        if model and row.metadata.get("model") != model:
-            row.metadata["model"] = model
-            updated["model"] = model
+
+        def _apply(key, val, was_truncated):
+            if not val:
+                return
+            if row.metadata.get(key) != val:
+                row.metadata[key] = val
+                updated[key] = val
+            if was_truncated:
+                row.truncated_meta_keys.add(key)
+            else:
+                row.truncated_meta_keys.discard(key)
+
+        cwd, cwd_trunc = _safe_cwd(kwargs)
+        _apply("cwd", cwd, cwd_trunc)
+        ws, ws_trunc = _clean_text(kwargs.get("workspace_root"), max_bytes=1024, redact=False)
+        _apply("workspace_root", ws, ws_trunc)
+        model, model_trunc = _clean_text(kwargs.get("model"), max_bytes=128, redact=False)
+        _apply("model", model, model_trunc)
         for title_key in ("title", "session_title", "session_name"):
-            title = _clean_text(kwargs.get(title_key), max_bytes=512, redact=True)
+            title, title_trunc = _clean_text(kwargs.get(title_key), max_bytes=512, redact=True)
             if title:
-                if row.metadata.get("title") != title:
-                    row.metadata["title"] = title
-                    updated["title"] = title
+                _apply("title", title, title_trunc)
                 break
         if self._harness_version and "harness_version" not in row.metadata:
-            row.metadata["harness_version"] = self._harness_version
-            updated["harness_version"] = self._harness_version
+            _apply("harness_version", self._harness_version, self._harness_version_truncated)
         return updated
 
-    def _send_locked(self, row, msg_type, payload=None):
+    def _send_locked(self, row, msg_type, payload=None, truncated=False):
         client = self._ensure_client_locked()
         if client is None:
             return
         row.occurred_at = _utc_now_iso()
-        client.send({
+        body = payload if payload is not None else {}
+        is_truncated = bool(truncated)
+        meta_in_body = body.get("metadata")
+        if isinstance(meta_in_body, dict) and row.has_truncated_metadata(meta_in_body.keys()):
+            is_truncated = True
+        if "topology" in body and row.topology_truncated:
+            is_truncated = True
+        msg = {
             "type": msg_type,
             "instance_id": row.instance_id,
             "occurred_at": row.occurred_at,
-            "payload": payload if payload is not None else {},
-        })
+            "payload": body,
+        }
+        if is_truncated:
+            msg["truncated"] = True
+        client.send(msg)
 
     def _ensure_session_started_locked(self, kwargs, default_sid=None):
         sid = self._extract_session_id(kwargs) or default_sid
@@ -865,7 +1059,7 @@ class _HermesObserver:
             if row is None:
                 return
 
-            tool_name = _clean_text(kwargs.get("tool_name"), max_bytes=128, redact=False)
+            tool_name, tool_truncated = _clean_text(kwargs.get("tool_name"), max_bytes=128, redact=False)
             tool_call_id = _clean_opaque_id(kwargs.get("tool_call_id"), max_bytes=96)
             turn_id = _clean_opaque_id(kwargs.get("turn_id")) or row.turn_id
 
@@ -921,7 +1115,7 @@ class _HermesObserver:
                 activity_payload["turn_id"] = turn_id
             if tool_name:
                 activity_payload["tool_name"] = tool_name
-            self._send_locked(row, "turn.activity", activity_payload)
+            self._send_locked(row, "turn.activity", activity_payload, truncated=tool_truncated)
 
     def on_post_tool_call(self, **kwargs):
         with self._lock:
@@ -931,7 +1125,7 @@ class _HermesObserver:
             if row is None:
                 return
 
-            tool_name = _clean_text(kwargs.get("tool_name"), max_bytes=128, redact=False)
+            tool_name, _ = _clean_text(kwargs.get("tool_name"), max_bytes=128, redact=False)
             tool_call_id = _clean_opaque_id(kwargs.get("tool_call_id"), max_bytes=96)
             if tool_call_id:
                 row.active_tool_calls.discard(tool_call_id)
@@ -1115,14 +1309,19 @@ class _HermesObserver:
                 "role": "subagent",
                 "link_confidence": "explicit",
             }
-            child_role = _clean_text(kwargs.get("child_role"), max_bytes=64, redact=True)
+            child_role, role_truncated = _clean_text(kwargs.get("child_role"), max_bytes=64, redact=True)
+            topology_truncated = False
             if child_role and len(child_role) <= 64 and "\n" not in child_role:
                 topology["member_name"] = child_role
+                topology_truncated = role_truncated
 
             metadata = {}
-            cwd = _safe_cwd(kwargs)
+            truncated_meta_keys = set()
+            cwd, cwd_truncated = _safe_cwd(kwargs)
             if cwd:
                 metadata["cwd"] = cwd
+                if cwd_truncated:
+                    truncated_meta_keys.add("cwd")
 
             row = _SessionRow(
                 session_id=child_sid_clean,
@@ -1132,6 +1331,8 @@ class _HermesObserver:
                 topology=topology,
                 is_subagent=True,
                 parent_instance_id=parent_instance_id,
+                truncated_meta_keys=truncated_meta_keys,
+                topology_truncated=topology_truncated,
             )
 
             self._ensure_client_locked()

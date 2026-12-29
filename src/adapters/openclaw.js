@@ -1,16 +1,18 @@
 import { basename } from 'node:path'
 import { fingerprint } from '../process.js'
 import { createPersistent, socketPath as defaultSocketPath } from '../transport.js'
+import {
+  classifyOpenClawErrorKind,
+  cleanOpenClawMetadata,
+  formatOpenClawModel,
+  OPENCLAW_HARNESS,
+  OPENCLAW_RUNTIME_EXECUTABLES,
+  OPENCLAW_VALUE_FLAGS,
+  openClawInstanceId,
+} from './openclaw-shared.js'
 import { isMonitorDisabled, scopedId, text } from './shared.js'
 
-const HARNESS = 'openclaw'
 const DEFAULT_BLIND_SPOTS = ['approval_state']
-const RUNTIME_EXECUTABLES = new Set(['node', 'node.exe', 'bun', 'bun.exe', 'deno', 'deno.exe'])
-const VALUE_FLAGS = new Set([
-  '-p', '--profile', '-c', '--config', '--state-dir', '--log-level',
-  '--port', '--url', '--token', '--password', '--session', '--agent',
-  '-m', '--message', '--target',
-])
 
 const nowIso = () => new Date().toISOString()
 
@@ -29,7 +31,7 @@ function parseOpenClawCli(argv) {
 
   let startIndex = 1
   const firstBin = typeof argv[0] === 'string' ? basename(argv[0]).toLowerCase() : ''
-  if (RUNTIME_EXECUTABLES.has(firstBin)) {
+  if (OPENCLAW_RUNTIME_EXECUTABLES.has(firstBin)) {
     while (startIndex < argv.length && typeof argv[startIndex] === 'string' && argv[startIndex].startsWith('-')) {
       startIndex++
     }
@@ -54,7 +56,7 @@ function parseOpenClawCli(argv) {
         hasLocal = true
       } else if (token === '--no-local' || token === '--local=false' || token === '--local=0') {
         hasLocal = false
-      } else if (VALUE_FLAGS.has(token)) {
+      } else if (OPENCLAW_VALUE_FLAGS.has(token)) {
         expectFlagValue = true
       }
       continue
@@ -83,26 +85,6 @@ export function isLocalInteractiveTuiContext({
   return false
 }
 
-function formatModel(provider, modelId) {
-  const cleanModel = text(modelId)
-  if (!cleanModel) return undefined
-  const cleanProvider = text(provider)
-  if (cleanProvider && !cleanModel.startsWith(`${cleanProvider}/`)) {
-    return text(`${cleanProvider}/${cleanModel}`, 128) ?? text(cleanModel, 128)
-  }
-  return text(cleanModel, 128)
-}
-
-function classifyErrorKind(error, outcome) {
-  if (outcome === 'timeout') return 'api_error'
-  const raw = typeof error === 'string' ? error.toLowerCase() : ''
-  if (raw.includes('quota') || raw.includes('rate limit') || raw.includes('429')) return 'quota_exhausted'
-  if (raw.includes('api') || raw.includes('http') || raw.includes('provider') || raw.includes('upstream')) {
-    return 'api_error'
-  }
-  return 'runtime_error'
-}
-
 export function registerOpenClawPlugin(api, options = {}) {
   if (!api || typeof api.on !== 'function') return
 
@@ -117,10 +99,10 @@ export function registerOpenClawPlugin(api, options = {}) {
 
   const pid = options.pid ?? process.pid
   const localProcess = options.process ?? fingerprint(pid, false)
-  const defaultCwd = text(options.cwd ?? safeCwd(), 1024)
+  const defaultCwd = text(options.cwd ?? safeCwd())
   const socketTarget = options.socketPath ?? defaultSocketPath(env)
   const source = {
-    harness: HARNESS,
+    harness: OPENCLAW_HARNESS,
     source_kind: 'extension',
     adapter_id: scopedId('openclaw-local:', String(pid)),
   }
@@ -160,23 +142,10 @@ export function registerOpenClawPlugin(api, options = {}) {
     return chosen
   }
 
-  function instanceIdFor(key) {
-    return scopedId('openclaw:', key, 256)
-  }
-
-  function cleanMetadata(meta) {
-    const out = {}
-    if (text(meta.cwd, 1024)) out.cwd = text(meta.cwd, 1024)
-    if (text(meta.workspace_root, 1024)) out.workspace_root = text(meta.workspace_root, 1024)
-    if (text(meta.title, 512)) out.title = text(meta.title, 512)
-    if (text(meta.model, 128)) out.model = text(meta.model, 128)
-    return out
-  }
-
   function updateRowMetadata(row, event, ctx) {
-    const workspaceRoot = text(ctx?.workspaceDir, 1024)
-    const title = text(event?.title ?? ctx?.title, 512)
-    const model = formatModel(ctx?.modelProviderId ?? event?.provider, ctx?.modelId ?? event?.model)
+    const workspaceRoot = text(ctx?.workspaceDir)
+    const title = text(event?.title ?? ctx?.title)
+    const model = formatOpenClawModel(ctx?.modelProviderId ?? event?.provider, ctx?.modelId ?? event?.model)
 
     let changed = false
     if (workspaceRoot && row.metadata.workspace_root !== workspaceRoot) {
@@ -202,7 +171,7 @@ export function registerOpenClawPlugin(api, options = {}) {
       reason,
       lifecycle: 'alive',
       blind_spots: [...DEFAULT_BLIND_SPOTS],
-      metadata: cleanMetadata(row.metadata),
+      metadata: cleanOpenClawMetadata(row.metadata),
     }
     if (localProcess) payload.process = { ...localProcess, shared: false }
     if (row.topology) payload.topology = { ...row.topology }
@@ -243,17 +212,21 @@ export function registerOpenClawPlugin(api, options = {}) {
     let row = active.get(key)
     if (row) {
       updateRowMetadata(row, event, ctx)
+      if (extra.parentKey && !row.parentKey && extra.parentKey !== key) {
+        row.parentKey = extra.parentKey
+      }
       if (extra.topology && !row.topology?.parent_instance_id && extra.topology.parent_instance_id) {
         row.topology = { ...row.topology, ...extra.topology }
         send(row, 'topology.linked', { ...extra.topology })
       }
       return row
     }
-    const instance_id = instanceIdFor(key)
+    const instance_id = openClawInstanceId(key)
     if (!instance_id) return undefined
     row = {
       key,
       instance_id,
+      parentKey: extra.parentKey && extra.parentKey !== key ? extra.parentKey : undefined,
       occurred_at: nowIso(),
       state: 'idle',
       reason: 'initialized',
@@ -262,17 +235,17 @@ export function registerOpenClawPlugin(api, options = {}) {
       interruptedRunId: undefined,
       interrupted: false,
       topology: extra.topology ? { ...extra.topology } : undefined,
-      metadata: cleanMetadata({
+      metadata: cleanOpenClawMetadata({
         cwd: extra.cwd ?? defaultCwd,
-        workspace_root: extra.workspace_root ?? text(ctx?.workspaceDir, 1024),
-        title: extra.title ?? text(event?.title ?? ctx?.title, 512),
-        model: extra.model ?? formatModel(ctx?.modelProviderId ?? event?.provider, ctx?.modelId ?? event?.model),
+        workspace_root: extra.workspace_root ?? text(ctx?.workspaceDir),
+        title: extra.title ?? text(event?.title ?? ctx?.title),
+        model: extra.model ?? formatOpenClawModel(ctx?.modelProviderId ?? event?.provider, ctx?.modelId ?? event?.model),
       }),
     }
     active.set(key, row)
     const startPayload = {
       initial_reason: 'initialized',
-      metadata: cleanMetadata(row.metadata),
+      metadata: cleanOpenClawMetadata(row.metadata),
       blind_spots: [...DEFAULT_BLIND_SPOTS],
     }
     if (localProcess) startPayload.process = { ...localProcess, shared: false }
@@ -287,7 +260,7 @@ export function registerOpenClawPlugin(api, options = {}) {
     if (runId) row.runId = runId
     row.state = 'working'
     row.reason = 'running'
-    const payload = { metadata: cleanMetadata(row.metadata) }
+    const payload = { metadata: cleanOpenClawMetadata(row.metadata) }
     if (row.runId) payload.turn_id = row.runId
     send(row, 'turn.started', payload)
   }
@@ -356,7 +329,7 @@ export function registerOpenClawPlugin(api, options = {}) {
       startTurn(row, runId)
       return
     }
-    const payload = { metadata: cleanMetadata(row.metadata) }
+    const payload = { metadata: cleanOpenClawMetadata(row.metadata) }
     if (runId ?? row.runId) payload.turn_id = runId ?? row.runId
     send(row, 'turn.activity', payload)
   }))
@@ -370,19 +343,20 @@ export function registerOpenClawPlugin(api, options = {}) {
       event?.parentSessionKey ??
       event?.requester?.sessionKey,
     )
-    const childId = instanceIdFor(childKey)
-    const parentId = parentKey ? instanceIdFor(parentKey) : undefined
+    const childId = openClawInstanceId(childKey)
+    const parentId = parentKey ? openClawInstanceId(parentKey) : undefined
     const parentRow = parentKey ? active.get(parentKey) : undefined
     const topology = parentId && parentId !== childId
       ? { parent_instance_id: parentId, link_confidence: 'explicit', role: 'subagent' }
       : { role: 'subagent' }
 
     const row = ensureSession(childKey, event, ctx, {
+      parentKey: parentKey && parentKey !== childKey ? parentKey : undefined,
       topology,
       cwd: parentRow?.metadata.cwd ?? defaultCwd,
       workspace_root: parentRow?.metadata.workspace_root,
-      title: text(event?.label, 512) ?? text(event?.agentId, 512),
-      model: formatModel(event?.resolvedProvider, event?.resolvedModel),
+      title: text(event?.label) ?? text(event?.agentId),
+      model: formatOpenClawModel(event?.resolvedProvider, event?.resolvedModel),
     })
     if (!row) return
     if (row.state !== 'working') {
@@ -402,7 +376,7 @@ export function registerOpenClawPlugin(api, options = {}) {
     const outcome = text(event?.outcome)
     const reason = text(event?.reason)
     if (outcome === 'error' || outcome === 'timeout' || Boolean(event?.error)) {
-      const kind = classifyErrorKind(event?.error, outcome)
+      const kind = classifyOpenClawErrorKind(event?.error, outcome)
       row.state = 'error'
       row.reason = kind
       send(row, 'error.occurred', { kind, fatal: true })
@@ -421,11 +395,11 @@ export function registerOpenClawPlugin(api, options = {}) {
     if (!key) return
     const row = ensureSession(key, event, ctx)
     if (!row) return
-    const toolName = text(event?.toolName ?? ctx?.toolName, 128)
+    const toolName = text(event?.toolName ?? ctx?.toolName)
     if (row.state !== 'working') {
       row.state = 'working'
       row.reason = 'running'
-      const startPayload = { metadata: cleanMetadata(row.metadata) }
+      const startPayload = { metadata: cleanOpenClawMetadata(row.metadata) }
       if (text(event?.runId ?? ctx?.runId, 128)) startPayload.turn_id = text(event?.runId ?? ctx?.runId, 128)
       send(row, 'turn.started', startPayload)
     }
@@ -440,7 +414,7 @@ export function registerOpenClawPlugin(api, options = {}) {
     if (!key) return
     const row = active.get(key)
     if (!row || row.state !== 'working') return
-    const toolName = text(event?.toolName ?? ctx?.toolName, 128)
+    const toolName = text(event?.toolName ?? ctx?.toolName)
     const payload = {}
     if (toolName) payload.tool_name = toolName
     if (row.runId) payload.turn_id = row.runId
@@ -524,7 +498,7 @@ export function registerOpenClawPlugin(api, options = {}) {
     }
 
     if (event?.success === false || (event?.success !== true && Boolean(event?.error))) {
-      const kind = classifyErrorKind(event?.error)
+      const kind = classifyOpenClawErrorKind(event?.error)
       row.state = 'error'
       row.reason = kind
       send(row, 'error.occurred', { kind })
@@ -533,19 +507,27 @@ export function registerOpenClawPlugin(api, options = {}) {
 
     row.state = 'finished'
     row.reason = 'turn_completed'
-    const payload = { skip_classifier: true, metadata: cleanMetadata(row.metadata) }
+    const payload = { skip_classifier: true, metadata: cleanOpenClawMetadata(row.metadata) }
     if (runId) payload.turn_id = runId
     send(row, 'turn.ended', payload)
   }))
+
+  function endRowRecursively(row, endReason) {
+    if (!active.delete(row.key)) return
+    const children = Array.from(active.values()).filter(child => child.parentKey === row.key)
+    for (const child of children) {
+      endRowRecursively(child, 'exited')
+    }
+    send(row, 'instance.ended', { reason: endReason })
+  }
 
   api.on('session_end', safely((event, ctx) => {
     const key = resolveKey(event, ctx)
     if (!key) return
     const row = active.get(key)
     if (!row) return
-    active.delete(key)
     const endReason = event?.reason === 'deleted' ? 'cancelled' : 'exited'
-    send(row, 'instance.ended', { reason: endReason })
+    endRowRecursively(row, endReason)
     if (active.size === 0 && (event?.reason === 'shutdown' || event?.reason === 'restart')) {
       void closeChannel()
     }

@@ -19,6 +19,7 @@ export function connectPersistent(source, {
   syncBatch = DEFAULT_SYNC_BATCH,
   defaultBlindSpots,
   heartbeatMs = 10_000,
+  initialSyncReason = 'bootstrap',
 }) {
   const epoch = randomUUID()
   const interval_ms = Math.max(MIN_HEARTBEAT_MS, Math.trunc(heartbeatMs))
@@ -247,7 +248,7 @@ export function connectPersistent(source, {
     })
 
     // Queue startup before returning so a short-lived client can send and close immediately.
-    if (isInitial) startSession('bootstrap')
+    if (isInitial) startSession(initialSyncReason)
   }
 
   connect(true)

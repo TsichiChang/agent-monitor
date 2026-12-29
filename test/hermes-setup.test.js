@@ -320,3 +320,33 @@ test('Hermes setup-rpc lifecycle responses pass strict setup-rpc.schema.json val
   runCli('uninstall', '--yes')
   assert.match(runCli('status'), /hermes: not_installed/)
 })
+
+test('Hermes uninstall safely removes macOS .DS_Store inside managed plugin dir so re-inspect and reinstall succeed (F7)', async t => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'am-hermes-dsstore-'))
+  t.after(() => rm(homeDir, { recursive: true, force: true }))
+  const ctx = {
+    homeDir,
+    env: { HOME: homeDir },
+    pathEnv: '',
+    repoDir: REPO_ROOT,
+    harnesses: ['hermes'],
+  }
+  const pluginDir = join(homeDir, '.hermes', 'plugins', 'agent-monitor')
+  const dsStorePath = join(pluginDir, '.DS_Store')
+
+  await applyPlan(await planSetup(ctx))
+  await writeFile(dsStorePath, 'fake finder metadata', { mode: 0o644 })
+
+  const beforeUninstall = (await inspectAll(ctx)).harnesses[0]
+  assert.equal(beforeUninstall.status, 'installed')
+
+  await applyPlan(await planUninstall(ctx))
+  await assert.rejects(stat(pluginDir), { code: 'ENOENT' }, 'pluginDir must be removed even when .DS_Store was present')
+
+  const afterUninstall = (await inspectAll(ctx)).harnesses[0]
+  assert.equal(afterUninstall.status, 'not_installed', 'Re-inspect after uninstall must report not_installed, not conflict')
+
+  await applyPlan(await planSetup(ctx))
+  const afterReinstall = (await inspectAll(ctx)).harnesses[0]
+  assert.equal(afterReinstall.status, 'installed', 'Reinstall must succeed cleanly')
+})

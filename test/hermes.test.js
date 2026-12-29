@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
+import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { PassThrough } from 'node:stream'
@@ -632,4 +633,393 @@ for cb in ctx.u: cb()
   }
 
   assert.equal(monitor.frames.length, 0, `Expected zero frames for all silent contexts, got: ${JSON.stringify(monitor.frames)}`)
+})
+
+test('Hermes plugin sets top-level truncated=true when UTF-8 truncating oversized metadata, tool_name, or subagent role (H1)', async t => {
+  const { homeDir, pluginInit } = await installHermesPlugin(t)
+  const monitor = await createUdsMonitor(t)
+
+  const script = `
+import importlib.util, time
+
+class FakeCtx:
+    def __init__(self): self.h = {}; self.u = []
+    def process_role(self): return "cli"
+    def register_hook(self, n, cb, **kw): self.h.setdefault(n, []).append(cb)
+    def on_unload(self, cb): self.u.append(cb)
+    def fire(self, n, **kw):
+        for cb in self.h.get(n, []): assert cb(**kw) is None
+    def unload(self):
+        for cb in list(self.u): cb()
+
+spec = importlib.util.spec_from_file_location("hermes_plugins.agent_monitor", ${JSON.stringify(pluginInit)})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+ctx = FakeCtx()
+mod.register(ctx)
+
+long_title = "标题" * 200  # 1200 UTF-8 bytes (> 512)
+long_model = "provider/" + ("m" * 200)  # > 128 bytes
+long_tool = "工具_" + ("x" * 200)  # > 128 bytes
+long_role = "角色_" + ("r" * 100)  # > 64 bytes
+
+ctx.fire("on_session_start", session_id="trunc-1", title=long_title, model=long_model, platform="cli")
+ctx.fire("pre_llm_call", session_id="trunc-1", turn_id="t1", platform="cli")
+ctx.fire("pre_tool_call", session_id="trunc-1", tool_name=long_tool, tool_call_id="tc-long")
+ctx.fire("pre_tool_call", session_id="trunc-1", tool_name="short_tool", tool_call_id="tc-short")
+ctx.fire("subagent_start", parent_session_id="trunc-1", child_session_id="trunc-child", child_role=long_role)
+time.sleep(0.05)
+ctx.unload()
+`
+
+  const res = await runPythonScript(script, {
+    env: {
+      HOME: homeDir,
+      AGENT_MONITOR_SOCKET: monitor.socketPath,
+      AGENT_MONITOR_DISABLED: '',
+      HERMES_INTERACTIVE: '1',
+    },
+  })
+  assert.equal(res.code, 0, res.stderr)
+  await t.waitFor(() => assert.equal(monitor.frames.at(-1)?.type, 'adapter.bye'))
+
+  const started = monitor.frames.find(f => f.type === 'instance.started' && f.instance_id === 'hermes:trunc-1')
+  assert.ok(started)
+  assert.equal(started.truncated, true, 'Oversized title/model must set top-level truncated=true')
+  assert.ok(Buffer.byteLength(started.payload.metadata.title) <= 512)
+  assert.ok(started.payload.metadata.title.endsWith('…'))
+  assert.ok(Buffer.byteLength(started.payload.metadata.model) <= 128)
+  assert.ok(started.payload.metadata.model.endsWith('…'))
+
+  const activities = monitor.frames.filter(f => f.type === 'turn.activity' && f.instance_id === 'hermes:trunc-1')
+  assert.equal(activities.length, 2)
+  assert.equal(activities[0].truncated, true, 'Oversized tool_name must set top-level truncated=true')
+  assert.ok(Buffer.byteLength(activities[0].payload.tool_name) <= 128)
+  assert.ok(activities[0].payload.tool_name.endsWith('…'))
+  assert.equal(activities[1].truncated, undefined, 'Non-truncated frame must omit truncated flag')
+  assert.equal(activities[1].payload.tool_name, 'short_tool')
+
+  const childStarted = monitor.frames.find(f => f.type === 'instance.started' && f.instance_id === 'hermes:trunc-child')
+  assert.ok(childStarted)
+  assert.equal(childStarted.truncated, true, 'Oversized subagent child_role must set top-level truncated=true')
+  assert.ok(Buffer.byteLength(childStarted.payload.topology.member_name) <= 64)
+  assert.ok(childStarted.payload.topology.member_name.endsWith('…'))
+})
+
+test('Hermes plugin ignores explicit unmatched foreign session_id hooks without corrupting or ending the primary TUI session (F5)', async t => {
+  const { homeDir, pluginInit } = await installHermesPlugin(t)
+  const monitor = await createUdsMonitor(t)
+
+  const script = `
+import importlib.util, time
+
+class FakeCtx:
+    def __init__(self): self.h = {}; self.u = []
+    def process_role(self): return "cli"
+    def register_hook(self, n, cb, **kw): self.h.setdefault(n, []).append(cb)
+    def on_unload(self, cb): self.u.append(cb)
+    def fire(self, n, **kw):
+        for cb in self.h.get(n, []): assert cb(**kw) is None
+    def unload(self):
+        for cb in list(self.u): cb()
+
+spec = importlib.util.spec_from_file_location("hermes_plugins.agent_monitor", ${JSON.stringify(pluginInit)})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+ctx = FakeCtx()
+mod.register(ctx)
+
+ctx.fire("on_session_start", session_id="primary-1", platform="cli")
+ctx.fire("pre_llm_call", session_id="primary-1", turn_id="t1", platform="cli")
+ctx.fire("pre_tool_call", session_id="primary-1", tool_name="clarify", tool_call_id="c1")
+
+# Foreign/fork hooks with an explicit unmatched session_id MUST NOT touch primary-1!
+ctx.fire("post_tool_call", session_id="foreign-fork", tool_name="clarify", tool_call_id="c1", status="ok")
+ctx.fire("agent_loop_stopped", session_id="foreign-fork", reason="user_stop")
+ctx.fire("on_session_end", session_id="foreign-fork", completed=True, platform="cli")
+ctx.fire("on_session_finalize", session_id="foreign-fork", platform="cli")
+ctx.fire("on_session_reset", session_id="foreign-fork", platform="cli")
+
+# Legacy hook omitting session_id altogether still resolves single active root
+ctx.fire("post_tool_call", tool_name="clarify", tool_call_id="c1", status="ok")
+ctx.fire("post_llm_call", session_id="primary-1", turn_id="t1", platform="cli")
+time.sleep(0.05)
+ctx.unload()
+`
+
+  const res = await runPythonScript(script, {
+    env: {
+      HOME: homeDir,
+      AGENT_MONITOR_SOCKET: monitor.socketPath,
+      AGENT_MONITOR_DISABLED: '',
+      HERMES_INTERACTIVE: '1',
+    },
+  })
+  assert.equal(res.code, 0, res.stderr)
+  await t.waitFor(() => assert.equal(monitor.frames.at(-1)?.type, 'adapter.bye'))
+
+  const primaryFrames = monitor.frames.filter(f => f.instance_id === 'hermes:primary-1')
+  assert.deepEqual(primaryFrames.map(f => f.type), [
+    'instance.started',
+    'turn.started',
+    'hitl.requested',
+    'hitl.resolved',   // resolved ONLY by legacy session_id-less post_tool_call, NOT by foreign-fork!
+    'turn.ended',
+    'instance.ended',  // ended ONLY on unload, NOT by foreign-fork finalize/end/reset!
+  ])
+  assert.equal(monitor.frames.some(f => f.instance_id === 'hermes:foreign-fork'), false)
+})
+
+test('Hermes persistent UDS drops events while disconnected and emits full active state.snapshot on delayed first connect and reconnect (H2)', async t => {
+  const { homeDir, pluginInit } = await installHermesPlugin(t)
+  const dir = await mkdtemp('/tmp/am-hermes-delay-')
+  const socketPath = join(dir, 'ingest.sock')
+  const frames = []
+  const core = new MonitorCore()
+  let endpoint
+
+  async function openServer() {
+    endpoint = await listen({
+      ingest(raw, connId) {
+        const res = readFrame(raw)
+        assert.equal(res.error, undefined)
+        assert.equal(validFrame(res.frame), true)
+        frames.push(res.frame)
+        core.ingest(res.frame, connId)
+      },
+      eof(connId) { core.eof(connId) },
+      record(err) { assert.fail(`Unexpected wire error: ${err}`) },
+    }, { path: socketPath })
+  }
+
+  t.after(async () => {
+    await endpoint?.close()
+    await rm(dir, { recursive: true, force: true })
+    assert.ok(validReadModel(core.snapshot()))
+  })
+
+  const driverScript = `
+import importlib.util, json, sys
+
+class FakeCtx:
+    def __init__(self): self.h = {}; self.u = []
+    def process_role(self): return "cli"
+    def register_hook(self, n, cb, **kw): self.h.setdefault(n, []).append(cb)
+    def on_unload(self, cb): self.u.append(cb)
+    def fire(self, n, **kw):
+        for cb in self.h.get(n, []): assert cb(**kw) is None
+    def unload(self):
+        for cb in list(self.u): cb()
+
+spec = importlib.util.spec_from_file_location("hermes_plugins.agent_monitor", ${JSON.stringify(pluginInit)})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+ctx = FakeCtx()
+mod.register(ctx)
+print(json.dumps({"ready": True}), flush=True)
+
+for line in sys.stdin:
+    cmd = json.loads(line)
+    op = cmd["op"]
+    if op == "fire":
+        ctx.fire(cmd["hook"], **cmd.get("kwargs", {}))
+    elif op == "unload":
+        ctx.unload()
+        break
+    print(json.dumps({"ok": op}), flush=True)
+`
+
+  const child = spawn('python3', ['-I', '-c', driverScript], {
+    env: {
+      PATH: process.env.PATH,
+      HOME: homeDir,
+      AGENT_MONITOR_SOCKET: socketPath,
+      AGENT_MONITOR_DISABLED: '',
+      HERMES_INTERACTIVE: '1',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  let stderr = ''
+  child.stderr.on('data', chunk => { stderr += chunk })
+  const outLines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  t.after(() => { try { child.kill('SIGKILL') } catch {} })
+
+  const ready = JSON.parse((await outLines.next()).value)
+  assert.equal(ready.ready, true)
+  const sendCmd = async payload => {
+    child.stdin.write(`${JSON.stringify(payload)}\n`)
+    const reply = JSON.parse((await outLines.next()).value)
+    assert.equal(reply.ok, payload.op)
+  }
+
+  // 1. Monitor is NOT running yet! Fire lifecycle events while disconnected.
+  await sendCmd({ op: 'fire', hook: 'on_session_start', kwargs: { session_id: 'delayed-1', title: 'Offline Start', platform: 'cli' } })
+  await sendCmd({ op: 'fire', hook: 'pre_llm_call', kwargs: { session_id: 'delayed-1', turn_id: 't1', platform: 'cli' } })
+  await sendCmd({ op: 'fire', hook: 'pre_tool_call', kwargs: { session_id: 'delayed-1', tool_name: 'stale_pre_connect_tool', tool_call_id: 'tc-pre' } })
+  await sendCmd({ op: 'fire', hook: 'pre_tool_call', kwargs: { session_id: 'delayed-1', tool_name: 'clarify', tool_call_id: 'cl-pre' } })
+
+  // 2. NOW open the UDS server (delayed first connect!)
+  await openServer()
+  await t.waitFor(() => {
+    assert.ok(frames.some(f => f.type === 'adapter.sync_end'))
+  })
+
+  const bootStart = frames.find(f => f.type === 'adapter.sync_start')
+  const bootEnd = frames.find(f => f.type === 'adapter.sync_end')
+  const bootSnaps = frames.filter(f => f.type === 'state.snapshot')
+  assert.equal(bootStart.payload.reason, 'bootstrap')
+  assert.equal(bootEnd.payload.snapshot_count, 1, 'Delayed first connect must snapshot active instances, never force []')
+  assert.equal(bootSnaps.length, 1)
+  assert.equal(bootSnaps[0].instance_id, 'hermes:delayed-1')
+  assert.equal(bootSnaps[0].payload.primary_state, 'waiting_input')
+  assert.equal(bootSnaps[0].payload.reason, 'user_question')
+  assert.equal(bootSnaps[0].payload.pending_blockers.length, 1)
+  // Stale pre-connect process events MUST have been dropped while disconnected
+  assert.equal(frames.some(f => f.type === 'turn.activity' && f.payload.tool_name === 'stale_pre_connect_tool'), false)
+
+  // 3. Disconnect UDS server, fire more events while disconnected, then reopen -> must drop stale events and resync cleanly
+  const beforeDisconnect = frames.length
+  await endpoint.close()
+  endpoint = undefined
+  await new Promise(resolve => setTimeout(resolve, 40))
+
+  await sendCmd({ op: 'fire', hook: 'post_tool_call', kwargs: { session_id: 'delayed-1', tool_name: 'clarify', tool_call_id: 'cl-pre', status: 'ok' } })
+  await sendCmd({ op: 'fire', hook: 'pre_tool_call', kwargs: { session_id: 'delayed-1', tool_name: 'stale_offline_tool', tool_call_id: 'tc-off' } })
+
+  await openServer()
+  await t.waitFor(() => {
+    const after = frames.slice(beforeDisconnect)
+    assert.ok(after.some(f => f.type === 'adapter.sync_end'))
+  })
+
+  const afterReconnect = frames.slice(beforeDisconnect)
+  assert.equal(afterReconnect.find(f => f.type === 'adapter.sync_start')?.payload.reason, 'reconnect')
+  const recSnap = afterReconnect.find(f => f.type === 'state.snapshot')
+  assert.ok(recSnap)
+  assert.equal(recSnap.payload.primary_state, 'working')
+  assert.equal(recSnap.payload.pending_blockers.length, 0)
+  assert.equal(afterReconnect.some(f => f.type === 'turn.activity' && f.payload.tool_name === 'stale_offline_tool'), false)
+
+  child.stdin.write(`${JSON.stringify({ op: 'unload' })}\n`)
+  await new Promise(resolve => child.once('close', resolve))
+  assert.equal(stderr, '')
+})
+
+test('Hermes persistent UDS bounds outbox on backpressure, reports dropped_count on heartbeat, and triggers post-drain state.snapshot resync (H2)', async t => {
+  const { homeDir, pluginInit } = await installHermesPlugin(t)
+  const dir = await mkdtemp('/tmp/am-hermes-bp-')
+  const socketPath = join(dir, 'ingest.sock')
+  const frames = []
+  let activeConn
+  let buf = ''
+
+  const server = createServer(conn => {
+    activeConn = conn
+    conn.setEncoding('utf8')
+    conn.on('data', chunk => {
+      buf += chunk
+      let nl
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl)
+        buf = buf.slice(nl + 1)
+        if (!line.trim()) continue
+        const res = readFrame(JSON.parse(line))
+        assert.equal(res.error, undefined, `Malformed frame: ${res.error}`)
+        assert.equal(validFrame(res.frame), true)
+        frames.push(res.frame)
+      }
+    })
+  })
+  await new Promise(resolve => server.listen(socketPath, resolve))
+  t.after(async () => {
+    activeConn?.destroy()
+    await new Promise(resolve => server.close(resolve))
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  const driverScript = `
+import importlib.util, json, sys
+
+class FakeCtx:
+    def __init__(self): self.h = {}; self.u = []
+    def process_role(self): return "cli"
+    def register_hook(self, n, cb, **kw): self.h.setdefault(n, []).append(cb)
+    def on_unload(self, cb): self.u.append(cb)
+    def fire(self, n, **kw):
+        for cb in self.h.get(n, []): assert cb(**kw) is None
+    def unload(self):
+        for cb in list(self.u): cb()
+
+spec = importlib.util.spec_from_file_location("hermes_plugins.agent_monitor", ${JSON.stringify(pluginInit)})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+ctx = FakeCtx()
+mod.register(ctx)
+print(json.dumps({"ready": True}), flush=True)
+
+for line in sys.stdin:
+    cmd = json.loads(line)
+    op = cmd["op"]
+    if op == "fire":
+        ctx.fire(cmd["hook"], **cmd.get("kwargs", {}))
+    elif op == "flood":
+        count = cmd["count"]
+        for i in range(count):
+            ctx.fire("pre_tool_call", session_id="bp-1", tool_name=f"tool_{i}_" + ("a" * 80), tool_call_id=f"tc-{i}")
+    elif op == "unload":
+        ctx.unload()
+        break
+    print(json.dumps({"ok": op}), flush=True)
+`
+
+  const child = spawn('python3', ['-I', '-c', driverScript], {
+    env: {
+      PATH: process.env.PATH,
+      HOME: homeDir,
+      AGENT_MONITOR_SOCKET: socketPath,
+      AGENT_MONITOR_DISABLED: '',
+      AGENT_MONITOR_HERMES_HEARTBEAT_MS: '1000',
+      HERMES_INTERACTIVE: '1',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  let stderr = ''
+  child.stderr.on('data', chunk => { stderr += chunk })
+  const outLines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  t.after(() => { try { child.kill('SIGKILL') } catch {} })
+
+  assert.equal(JSON.parse((await outLines.next()).value).ready, true)
+  const sendCmd = async payload => {
+    child.stdin.write(`${JSON.stringify(payload)}\n`)
+    const reply = JSON.parse((await outLines.next()).value)
+    assert.equal(reply.ok, payload.op)
+  }
+
+  await sendCmd({ op: 'fire', hook: 'on_session_start', kwargs: { session_id: 'bp-1', platform: 'cli' } })
+  await sendCmd({ op: 'fire', hook: 'pre_llm_call', kwargs: { session_id: 'bp-1', turn_id: 't1', platform: 'cli' } })
+  await t.waitFor(() => assert.ok(frames.some(f => f.type === 'turn.started')))
+
+  // Pause reading on the UDS server to create real socket backpressure, then flood > 256 events (> 100 KiB)
+  activeConn.pause()
+  const floodCount = 600
+  await sendCmd({ op: 'flood', count: floodCount })
+  await new Promise(resolve => setTimeout(resolve, 60))
+  activeConn.resume()
+
+  // Wait for post-drain resync batch AND heartbeat reporting dropped_count > 0
+  await t.waitFor(() => {
+    const resyncStart = frames.find(f => f.type === 'adapter.sync_start' && f.payload.reason === 'resync')
+    const resyncSnap = resyncStart && frames.find(f => f.type === 'state.snapshot' && f.payload.sync_id === resyncStart.payload.sync_id)
+    const hb = frames.find(f => f.type === 'adapter.heartbeat' && (f.payload.dropped_count ?? 0) > 0)
+    assert.ok(resyncStart, 'Expected post-drain resync sync_start')
+    assert.ok(resyncSnap, 'Expected post-drain state.snapshot')
+    assert.ok(hb, 'Expected heartbeat reporting dropped_count > 0')
+  })
+
+  const activities = frames.filter(f => f.type === 'turn.activity')
+  assert.ok(activities.length < floodCount, `Expected bounded drops (< ${floodCount}), got ${activities.length}`)
+
+  child.stdin.write(`${JSON.stringify({ op: 'unload' })}\n`)
+  await new Promise(resolve => child.once('close', resolve))
+  assert.equal(stderr, '')
 })

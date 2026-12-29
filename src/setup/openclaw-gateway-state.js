@@ -1,24 +1,34 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from 'node:crypto'
-import { lstat, readFile, unlink } from 'node:fs/promises'
+import { lstat, unlink } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
-import { atomicWriteFile, isPlainObject, serializeJson } from './fs.js'
+import {
+  atomicWriteFile,
+  checkNoSymlinkDir,
+  expandHome,
+  isPlainObject,
+  readNoSymlinkFile,
+  serializeJson,
+} from './fs.js'
 
-export const OPENCLAW_GATEWAY_CLIENT_ID = 'gateway-client'
-export const OPENCLAW_GATEWAY_CLIENT_MODE = 'backend'
-export const OPENCLAW_GATEWAY_ROLE = 'operator'
-export const OPENCLAW_GATEWAY_SCOPES = Object.freeze(['operator.read', 'operator.approvals'])
+export { checkNoSymlinkDir, readNoSymlinkFile }
+
+export const OPENCLAW_GATEWAY_CLIENT_PROFILE = Object.freeze({
+  clientId: 'gateway-client',
+  clientMode: 'backend',
+  role: 'operator',
+  scopes: Object.freeze(['operator.read', 'operator.approvals']),
+})
+
+export const OPENCLAW_GATEWAY_CLIENT_ID = OPENCLAW_GATEWAY_CLIENT_PROFILE.clientId
+export const OPENCLAW_GATEWAY_CLIENT_MODE = OPENCLAW_GATEWAY_CLIENT_PROFILE.clientMode
+export const OPENCLAW_GATEWAY_ROLE = OPENCLAW_GATEWAY_CLIENT_PROFILE.role
+export const OPENCLAW_GATEWAY_SCOPES = OPENCLAW_GATEWAY_CLIENT_PROFILE.scopes
 export const OPENCLAW_OBSERVER_SCHEMA_VERSION = 1
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 const DEVICE_ID_RE = /^[a-f0-9]{64}$/
 const PUBLIC_KEY_RE = /^[A-Za-z0-9_-]{43}$/
 const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/
-
-function expandHome(rawPath, homeDir) {
-  if (rawPath === '~') return homeDir
-  if (rawPath.startsWith('~/')) return join(homeDir, rawPath.slice(2))
-  return rawPath
-}
 
 export function resolveOpenClawConfigPaths({ homeDir, env = {} }) {
   const ocHomeRaw = env.OPENCLAW_HOME?.trim()
@@ -184,36 +194,6 @@ export function sanitizeDeviceId(raw) {
   if (typeof raw !== 'string') return undefined
   const trimmed = raw.trim().toLowerCase()
   return DEVICE_ID_RE.test(trimmed) ? trimmed : undefined
-}
-
-export async function checkNoSymlinkDir(dirPath) {
-  try {
-    const info = await lstat(dirPath)
-    if (info.isSymbolicLink()) return { exists: true, ok: false, kind: 'symlink' }
-    if (!info.isDirectory()) return { exists: true, ok: false, kind: 'not_dir' }
-    return { exists: true, ok: true }
-  } catch (error) {
-    if (error.code === 'ENOENT') return { exists: false, ok: true }
-    return { exists: true, ok: false, kind: 'error' }
-  }
-}
-
-export async function readNoSymlinkFile(filePath) {
-  let info
-  try {
-    info = await lstat(filePath)
-  } catch (error) {
-    if (error.code === 'ENOENT') return { exists: false }
-    return { exists: true, ok: false, kind: 'error' }
-  }
-  if (info.isSymbolicLink()) return { exists: true, ok: false, kind: 'symlink' }
-  if (!info.isFile()) return { exists: true, ok: false, kind: 'non_file' }
-  try {
-    const content = await readFile(filePath, 'utf8')
-    return { exists: true, ok: true, content, mode: info.mode & 0o777 }
-  } catch {
-    return { exists: true, ok: false, kind: 'error' }
-  }
 }
 
 export function parseGatewayObserverContent(rawContent) {

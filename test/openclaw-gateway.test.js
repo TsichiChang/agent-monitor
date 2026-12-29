@@ -1063,3 +1063,382 @@ test('bootstrap pending approvals, approval expiry, watchedSessions-less opencla
     assert.equal(sessions[0].instances[0].pending_blockers.length, 0)
   })
 })
+
+test('Gateway WS emits single bootstrap sync, closes UDS on disconnect to avoid zombies, and resets stale state/blockers cleanly on reconnect (F3)', async t => {
+  const gw = await createFakeGatewayServer(t, {
+    presence: [{ connectionId: 'tui-1', mode: 'tui', watchedSessions: ['agent:main:main'], ts: Date.now() }],
+    sessions: [{ key: 'agent:main:main', agentId: 'main', label: 'Before Restart', status: 'running', hasActiveRun: true }],
+    pendingApprovals: [
+      {
+        id: 'appr-pre-crash',
+        createdAtMs: Date.now(),
+        expiresAtMs: Date.now() + 60_000,
+        request: { sessionKey: 'agent:main:main', runId: 'run-pre', command: 'echo hi' },
+      },
+    ],
+  })
+
+  const homeDir = await mkdtemp('/tmp/am-ocgw-f3-')
+  const sockDir = await mkdtemp('/tmp/am-ocgw-f3s-')
+  t.after(async () => {
+    await rm(homeDir, { recursive: true, force: true })
+    await rm(sockDir, { recursive: true, force: true })
+  })
+  await mkdir(join(homeDir, '.openclaw'), { recursive: true })
+  await writeFile(join(homeDir, '.openclaw', 'openclaw.json'), `{ gateway: { mode: 'local', port: ${gw.port} } }\n`, { mode: 0o600 })
+  const env = { HOME: homeDir }
+  await applyPlan(await planSetup({ homeDir, env, pathEnv: '', repoDir: REPO_ROOT, harnesses: ['openclaw'] }))
+
+  const sockPath = join(sockDir, 'in.sock')
+  const core = new MonitorCore({ reconnectGraceMs: 80 })
+  const frames = []
+  let eofCount = 0
+  const endpoint = await listen({
+    ingest(frame, id) {
+      frames.push(frame)
+      assert.equal(validFrame(frame), true)
+      core.ingest(frame, id)
+    },
+    eof(id) {
+      eofCount++
+      core.eof(id)
+    },
+    record(c) { core.record(c) },
+  }, { path: sockPath })
+
+  const controller = new AbortController()
+  const running = watchOpenClawGateway({
+    path: sockPath,
+    signal: controller.signal,
+    homeDir,
+    env,
+    listLocalProcesses: async () => [],
+    reconnectMinMs: 250,
+    reconnectMaxMs: 500,
+  })
+  t.after(async () => {
+    controller.abort()
+    await running
+    await endpoint.close()
+  })
+
+  // 1. Initial connect: waiting_input with pending approval, and EXACTLY ONE bootstrap sync_start
+  await t.waitFor(() => {
+    const s = core.snapshot().sessions[0]
+    assert.equal(s?.aggregated_state, 'waiting_input')
+    assert.equal(s?.instances[0]?.pending_blockers.length, 1)
+  })
+  await delay(40)
+  const initialBootSyncs = frames.filter(f => f.type === 'adapter.sync_start' && f.payload.reason === 'bootstrap')
+  assert.equal(initialBootSyncs.length, 1, `Expected exactly 1 bootstrap sync_start, got ${initialBootSyncs.length}`)
+
+  // 2. Simulate Gateway WS crash/restart: server clears old pending approval & session is now idle/done
+  gw.state.pendingApprovals = []
+  gw.state.sessions = [{ key: 'agent:main:main', agentId: 'main', label: 'After Restart', status: 'done' }]
+  const framesBeforeDrop = frames.length
+  for (const s of [...gw.state.activeSockets]) s.destroy()
+
+  // UDS channel must close immediately (adapter.bye / EOF) so dead sessions are NOT heartbeated forever!
+  await t.waitFor(() => {
+    assert.ok(eofCount >= 1 || frames.slice(framesBeforeDrop).some(f => f.type === 'adapter.bye'), 'WS disconnect must close UDS channel')
+  })
+  await delay(100)
+  core.tick()
+  assert.equal(core.snapshot().sessions[0].aggregated_state, 'stale', 'Disconnected Gateway session must transition to stale, not zombie')
+
+  // 3. After reconnect to restarted Gateway, old waiting_input & blockers must be gone and sync reason must be 'reconnect'
+  await t.waitFor(() => {
+    const after = frames.slice(framesBeforeDrop)
+    assert.ok(after.some(f => f.type === 'adapter.sync_start' && f.payload.reason === 'reconnect'))
+    const s = core.snapshot().sessions[0]
+    assert.equal(s?.aggregated_state, 'finished')
+    assert.equal(s?.root_reason, 'turn_completed')
+    assert.equal(s?.instances[0]?.pending_blockers.length, 0)
+    assert.equal(s?.instances[0]?.metadata.title, 'After Restart')
+  })
+})
+
+test('Gateway WS UTF-8 truncates oversized metadata/tool_name with truncated=true (H3) and deduplicates stream=error by terminalRunId (#17)', async t => {
+  const longTitle = '网关标题'.repeat(100) // 1200 bytes > 512
+  const longModel = 'model-' + 'x'.repeat(200) // > 128 bytes
+  const longTool = '工具_' + 't'.repeat(200) // > 128 bytes
+
+  const gw = await createFakeGatewayServer(t, {
+    presence: [{ connectionId: 'tui-1', mode: 'tui', watchedSessions: ['agent:main:trunc'], ts: Date.now() }],
+    sessions: [{
+      key: 'agent:main:trunc',
+      agentId: 'main',
+      label: longTitle,
+      modelProvider: 'anthropic',
+      model: longModel,
+      status: 'idle',
+    }],
+  })
+
+  const homeDir = await mkdtemp('/tmp/am-ocgw-h3-')
+  const sockDir = await mkdtemp('/tmp/am-ocgw-h3s-')
+  t.after(async () => {
+    await rm(homeDir, { recursive: true, force: true })
+    await rm(sockDir, { recursive: true, force: true })
+  })
+  await mkdir(join(homeDir, '.openclaw'), { recursive: true })
+  await writeFile(join(homeDir, '.openclaw', 'openclaw.json'), `{ gateway: { mode: 'local', port: ${gw.port} } }\n`, { mode: 0o600 })
+  const env = { HOME: homeDir }
+  await applyPlan(await planSetup({ homeDir, env, pathEnv: '', repoDir: REPO_ROOT, harnesses: ['openclaw'] }))
+
+  const sockPath = join(sockDir, 'in.sock')
+  const core = new MonitorCore()
+  const frames = []
+  const endpoint = await listen({
+    ingest(frame, id) {
+      frames.push(frame)
+      assert.equal(validFrame(frame), true)
+      core.ingest(frame, id)
+    },
+    eof(id) { core.eof(id) },
+    record(c) { core.record(c) },
+  }, { path: sockPath })
+
+  const controller = new AbortController()
+  const running = watchOpenClawGateway({
+    path: sockPath,
+    signal: controller.signal,
+    homeDir,
+    env,
+    listLocalProcesses: async () => [],
+  })
+  t.after(async () => {
+    controller.abort()
+    await running
+    await endpoint.close()
+  })
+
+  await t.waitFor(() => {
+    assert.ok(frames.some(f => f.type === 'state.snapshot' && f.instance_id === 'openclaw:agent:main:trunc'))
+  })
+
+  const snap = frames.find(f => f.type === 'state.snapshot' && f.instance_id === 'openclaw:agent:main:trunc')
+  assert.equal(snap.truncated, true, 'Oversized title/model must set truncated=true')
+  assert.ok(snap.payload.metadata.title?.endsWith('…'))
+  assert.ok(Buffer.byteLength(snap.payload.metadata.title) <= 512)
+  assert.ok(snap.payload.metadata.model?.endsWith('…'))
+  assert.ok(Buffer.byteLength(snap.payload.metadata.model) <= 128)
+
+  gw.broadcastEvent('agent', {
+    runId: 'run-dedup',
+    seq: 1,
+    stream: 'tool',
+    ts: Date.now(),
+    sessionKey: 'agent:main:trunc',
+    data: { toolName: longTool },
+  })
+  await t.waitFor(() => {
+    assert.ok(frames.some(f => f.type === 'turn.activity' && f.instance_id === 'openclaw:agent:main:trunc'))
+  })
+  const toolFrame = frames.find(f => f.type === 'turn.activity' && f.instance_id === 'openclaw:agent:main:trunc')
+  assert.equal(toolFrame.truncated, true, 'Oversized tool_name must set truncated=true')
+  assert.ok(toolFrame.payload.tool_name?.endsWith('…'))
+  assert.ok(Buffer.byteLength(toolFrame.payload.tool_name) <= 128)
+
+  // Abort run-dedup, then send trailing stream='error' with the SAME runId -> must be deduplicated (stays idle/user_interrupted!)
+  gw.broadcastEvent('chat', {
+    runId: 'run-dedup',
+    sessionKey: 'agent:main:trunc',
+    seq: 2,
+    state: 'aborted',
+  })
+  gw.broadcastEvent('agent', {
+    runId: 'run-dedup',
+    seq: 3,
+    stream: 'error',
+    ts: Date.now(),
+    sessionKey: 'agent:main:trunc',
+    data: { error: 'trailing abort error' },
+  })
+  await delay(60)
+  const inst = core.snapshot().sessions[0].instances[0]
+  assert.equal(inst.primary_state, 'idle')
+  assert.equal(inst.reason, 'user_interrupted')
+  assert.equal(frames.some(f => f.type === 'error.occurred'), false)
+})
+
+test('Gateway WS refreshes sessions.list for newly introduced presence TUI sessions and emits state.snapshot on sessions.changed metadata updates (F6)', async t => {
+  const gw = await createFakeGatewayServer(t, {
+    presence: [{ connectionId: 'tui-1', mode: 'tui', watchedSessions: ['agent:main:initial'], ts: Date.now() }],
+    sessions: [
+      { key: 'agent:main:initial', agentId: 'main', label: 'Initial Title', workspaceDir: '/tmp/ws-initial', status: 'idle' },
+    ],
+  })
+
+  const homeDir = await mkdtemp('/tmp/am-ocgw-f6-')
+  t.after(() => rm(homeDir, { recursive: true, force: true }))
+  await mkdir(join(homeDir, '.openclaw'), { recursive: true })
+  await writeFile(join(homeDir, '.openclaw', 'openclaw.json'), `{ gateway: { mode: 'local', port: ${gw.port} } }\n`, { mode: 0o600 })
+  const env = { HOME: homeDir }
+  await applyPlan(await planSetup({ homeDir, env, pathEnv: '', repoDir: REPO_ROOT, harnesses: ['openclaw'] }))
+
+  const served = await startServedHarness(t, {
+    homeDir,
+    env,
+    openclawGateway: { listLocalProcesses: async () => [] },
+  })
+
+  await t.waitFor(() => {
+    const s = served.latest().sessions.find(x => x.root_instance_id === 'openclaw:agent:main:initial')
+    assert.equal(s?.instances[0]?.metadata.title, 'Initial Title')
+  })
+
+  // 1. sessions.changed updates metadata while session stays idle -> must emit snapshot immediately!
+  gw.broadcastEvent('sessions.changed', {
+    session: {
+      key: 'agent:main:initial',
+      agentId: 'main',
+      label: 'Renamed Title',
+      workspaceDir: '/tmp/ws-renamed',
+      modelProvider: 'openai',
+      model: 'gpt-5',
+      status: 'idle',
+    },
+  })
+  await t.waitFor(() => {
+    const s = served.latest().sessions.find(x => x.root_instance_id === 'openclaw:agent:main:initial')
+    assert.equal(s?.instances[0]?.metadata.title, 'Renamed Title')
+    assert.equal(s?.instances[0]?.metadata.workspace_root, '/tmp/ws-renamed')
+    assert.equal(s?.instances[0]?.metadata.model, 'openai/gpt-5')
+  })
+
+  // 2. Post-bootstrap presence announces a brand-new TUI sessionKey absent from knownSessions -> refreshes sessions.list to fetch metadata!
+  gw.state.sessions = [
+    ...gw.state.sessions,
+    {
+      key: 'agent:main:late-tui',
+      agentId: 'main',
+      label: 'Late TUI Session',
+      workspaceDir: '/tmp/ws-late',
+      modelProvider: 'anthropic',
+      model: 'claude-sonnet-4-5',
+      status: 'idle',
+    },
+  ]
+  gw.broadcastEvent('presence', {
+    presence: [
+      { connectionId: 'tui-1', mode: 'tui', watchedSessions: ['agent:main:initial'], ts: Date.now() },
+      { connectionId: 'tui-2', mode: 'tui', watchedSessions: ['agent:main:late-tui'], ts: Date.now() },
+    ],
+  })
+  await t.waitFor(() => {
+    const late = served.latest().sessions.find(x => x.root_instance_id === 'openclaw:agent:main:late-tui')
+    assert.equal(late?.instances[0]?.metadata.title, 'Late TUI Session')
+    assert.equal(late?.instances[0]?.metadata.workspace_root, '/tmp/ws-late')
+    assert.equal(late?.instances[0]?.metadata.model, 'anthropic/claude-sonnet-4-5')
+  })
+})
+
+test('Gateway WS discards out-of-order stale refreshProcessBindings completions so ambiguity degradation is never overwritten (F8)', async t => {
+  const startedA = '2026-12-29T11:50:00.000Z'
+  const startedB = '2026-12-29T11:51:00.000Z'
+  const singleProcs = [{ pid: 7001, started_at: startedA, args: 'openclaw tui' }]
+  const ambiguousProcs = [
+    { pid: 7001, started_at: startedA, args: 'openclaw tui' },
+    { pid: 7002, started_at: startedB, args: 'openclaw tui' },
+  ]
+
+  let callCount = 0
+  let resolveStaleCall
+  let staleCallStarted
+
+  const gw = await createFakeGatewayServer(t, {
+    presence: [{ connectionId: 'tui-1', mode: 'tui', watchedSessions: ['agent:main:race'], ts: Date.now() }],
+    sessions: [{ key: 'agent:main:race', agentId: 'main', label: 'Race Session', status: 'running', hasActiveRun: true }],
+  })
+
+  const homeDir = await mkdtemp('/tmp/am-ocgw-f8-')
+  t.after(() => rm(homeDir, { recursive: true, force: true }))
+  await mkdir(join(homeDir, '.openclaw'), { recursive: true })
+  await writeFile(join(homeDir, '.openclaw', 'openclaw.json'), `{ gateway: { mode: 'local', port: ${gw.port} } }\n`, { mode: 0o600 })
+  const env = { HOME: homeDir }
+  await applyPlan(await planSetup({ homeDir, env, pathEnv: '', repoDir: REPO_ROOT, harnesses: ['openclaw'] }))
+
+  const served = await startServedHarness(t, {
+    homeDir,
+    env,
+    openclawGateway: {
+      processRefreshMs: 60_000,
+      listLocalProcesses() {
+        callCount++
+        if (callCount === 1) return Promise.resolve(singleProcs)
+        if (callCount === 2) {
+          staleCallStarted?.()
+          return new Promise(resolve => { resolveStaleCall = () => resolve(singleProcs) })
+        }
+        return Promise.resolve(ambiguousProcs)
+      },
+    },
+  })
+
+  // Initial bootstrap binds unique PID 7001 (shared: false)
+  await t.waitFor(() => {
+    const inst = served.latest().sessions[0]?.instances[0]
+    assert.deepEqual(inst?.process, { pid: 7001, started_at: startedA, shared: false })
+  })
+
+  // Trigger call #2 (slow stale single-PID ps), wait for it to start, then trigger call #3 (fast ambiguous ps)
+  const call2Started = new Promise(resolve => { staleCallStarted = resolve })
+  gw.broadcastEvent('presence', {
+    presence: [{ connectionId: 'tui-1', mode: 'tui', watchedSessions: ['agent:main:race'], ts: Date.now() }],
+  })
+  await call2Started
+
+  gw.broadcastEvent('presence', {
+    presence: [{ connectionId: 'tui-1', mode: 'tui', watchedSessions: ['agent:main:race'], ts: Date.now() }],
+  })
+  await t.waitFor(() => {
+    const inst = served.latest().sessions[0]?.instances[0]
+    assert.equal(inst?.process?.shared, true, 'Newer ambiguous scan must degrade to shared=true')
+  })
+
+  // Now resolve the older stale call #2 with singleProcs -> MUST be discarded!
+  resolveStaleCall()
+  await delay(80)
+  const instAfter = served.latest().sessions[0]?.instances[0]
+  assert.equal(instAfter?.process?.shared, true, 'Stale ps completion must NEVER overwrite newer ambiguity degradation')
+})
+
+test('Gateway WS recovers automatically via backoff/config watch after resolveLocalGatewayConnection transiently returns null (F9)', async t => {
+  const gw = await createFakeGatewayServer(t, {
+    presence: [{ connectionId: 'tui-1', mode: 'tui', watchedSessions: ['agent:main:recover'], ts: Date.now() }],
+    sessions: [{ key: 'agent:main:recover', agentId: 'main', label: 'Recovered TUI', status: 'idle' }],
+  })
+
+  const homeDir = await mkdtemp('/tmp/am-ocgw-f9-')
+  t.after(() => rm(homeDir, { recursive: true, force: true }))
+  const configPath = join(homeDir, '.openclaw', 'openclaw.json')
+  await mkdir(join(homeDir, '.openclaw'), { recursive: true })
+  // First write valid config so setup succeeds, then simulate transient half-written/remote config
+  await writeFile(configPath, `{ gateway: { mode: 'remote', port: ${gw.port} } }\n`, { mode: 0o600 })
+  const env = { HOME: homeDir }
+  await applyPlan(await planSetup({ homeDir, env, pathEnv: '', repoDir: REPO_ROOT, harnesses: ['openclaw'] }))
+
+  const served = await startServedHarness(t, {
+    homeDir,
+    env,
+    openclawGateway: {
+      listLocalProcesses: async () => [],
+      reconnectMinMs: 40,
+      reconnectMaxMs: 120,
+    },
+  })
+
+  // Initially mode='remote' -> resolveLocalGatewayConnection returns null -> 0 connections
+  await delay(100)
+  assert.equal(gw.state.connectionCount, 0)
+
+  // Now user fixes openclaw.json to mode='local' -> watcher/backoff recovers without restarting serve()!
+  await writeFile(configPath, `{ gateway: { mode: 'local', port: ${gw.port} } }\n`, { mode: 0o600 })
+
+  await t.waitFor(() => {
+    assert.ok(gw.state.connectionCount >= 1, 'Gateway WS must recover once config becomes valid local')
+    const s = served.latest().sessions.find(x => x.root_instance_id === 'openclaw:agent:main:recover')
+    assert.equal(s?.instances[0]?.metadata.title, 'Recovered TUI')
+  })
+})

@@ -586,7 +586,9 @@ test('Precision uninstall removes only managed entries, preserves post-install u
 
     assert.equal(res.updated.length, 4)
     assert.equal(res.deleted.length, 7) // pi extension, both generated DSH patches, generated OpenClaw config & gateway-observer, and Hermes plugin.yaml & __init__.py
-    assert.equal(res.backups.length, 11)
+    // OpenClaw's gateway-observer.json holds an Ed25519 private key and intentionally skips backups (F4).
+    assert.equal(res.backups.length, 10)
+    assert.equal(res.backups.some(b => b.sourcePath.endsWith('gateway-observer.json')), false)
 
     // Claude preserves editor + user Stop hook, cleans all other 18 empty event arrays
     const claudeAfter = await readJson(claudePath)

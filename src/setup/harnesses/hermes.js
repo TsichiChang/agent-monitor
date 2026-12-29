@@ -1,6 +1,6 @@
-import { lstat, readdir, readFile, unlink } from 'node:fs/promises'
+import { readdir, unlink } from 'node:fs/promises'
 import { dirname, isAbsolute, join, posix, resolve } from 'node:path'
-import { safeRemoveEmptyDir } from '../fs.js'
+import { expandHome, lstatSafe, readNoSymlinkFile, safeRemoveEmptyDir } from '../fs.js'
 
 const PLUGIN_NAME = 'agent-monitor'
 const PLUGIN_VERSION = '1.0.0'
@@ -128,31 +128,16 @@ function parseManagedPluginShim(content) {
   return { version, adapterPath }
 }
 
-async function lstatSafe(path) {
-  try {
-    return { exists: true, info: await lstat(path) }
-  } catch (error) {
-    if (error.code === 'ENOENT') return { exists: false }
-    return { exists: true, error: error.message }
-  }
-}
-
 async function readRegularNoSymlink(filePath) {
-  const checked = await lstatSafe(filePath)
-  if (!checked.exists) return { exists: false }
-  if (checked.error) return { exists: true, ok: false, kind: 'error', error: checked.error }
-  if (checked.info.isSymbolicLink()) {
-    return { exists: true, ok: false, kind: 'symlink', error: `检测到符号链接 ${filePath}，已跳过以避免写入未知目标。` }
+  const result = await readNoSymlinkFile(filePath)
+  if (!result.exists || result.ok) return result
+  if (result.kind === 'symlink') {
+    return { ...result, error: `检测到符号链接 ${filePath}，已跳过以避免写入未知目标。` }
   }
-  if (!checked.info.isFile()) {
-    return { exists: true, ok: false, kind: 'non_file', error: `路径 ${filePath} 不是常规文件，已跳过。` }
+  if (result.kind === 'non_file') {
+    return { ...result, error: `路径 ${filePath} 不是常规文件，已跳过。` }
   }
-  try {
-    const content = await readFile(filePath, 'utf8')
-    return { exists: true, ok: true, content, mode: checked.info.mode & 0o777 }
-  } catch (error) {
-    return { exists: true, ok: false, kind: 'error', error: `无法读取 ${filePath}: ${error.message}` }
-  }
+  return { ...result, error: `无法读取 ${filePath}: ${result.error ?? 'unknown error'}` }
 }
 
 async function inspectPluginDirectoryGuard(pluginDir) {
@@ -194,6 +179,13 @@ async function inspectPluginDirectoryGuard(pluginDir) {
       }
       continue
     }
+    if (name === '.DS_Store') {
+      const dsCheck = await lstatSafe(join(pluginDir, name))
+      if (dsCheck.exists && (dsCheck.error || dsCheck.info.isSymbolicLink() || !dsCheck.info.isFile())) {
+        return { status: 'conflict', reason: `Hermes 插件目录包含非受管 ${name} 符号链接或目录，已跳过。` }
+      }
+      continue
+    }
     if (CACHE_FILENAMES.has(name)) continue
     return {
       status: 'conflict',
@@ -226,10 +218,16 @@ async function cleanupPycacheIfSafe(pluginDir) {
   await safeRemoveEmptyDir(pycacheDir)
 }
 
+async function cleanupDsStoreIfSafe(pluginDir) {
+  const dsStorePath = join(pluginDir, '.DS_Store')
+  const checked = await lstatSafe(dsStorePath)
+  if (!checked.exists || checked.error || checked.info.isSymbolicLink() || !checked.info.isFile()) return
+  await unlink(dsStorePath).catch(() => {})
+}
+
 function resolveHermesHome({ homeDir, env }) {
   const raw = env?.HERMES_HOME?.trim() ? env.HERMES_HOME.trim() : join(homeDir, '.hermes')
-  const expanded = raw === '~' || raw.startsWith('~/') ? join(homeDir, raw.slice(1)) : raw
-  return resolve(expanded)
+  return resolve(expandHome(raw, homeDir))
 }
 
 export function createHermesHarness(meta) {
@@ -459,6 +457,7 @@ export function createHermesHarness(meta) {
       const dirs = new Set(deletedFiles.map(file => dirname(file.path)))
       for (const pluginDir of dirs) {
         await cleanupPycacheIfSafe(pluginDir)
+        await cleanupDsStoreIfSafe(pluginDir)
         await safeRemoveEmptyDir(pluginDir)
       }
     },

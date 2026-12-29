@@ -1,6 +1,6 @@
 # Agent Monitor
 
-在本机观察 Claude Code、Codex、Antigravity、pi 和 DeepSeek Harness 的 Web、Desktop 两端。各端 Adapter 把原生信号送到同一个 Unix socket，Monitor Core 按实例归约，并输出每个 Session 的聚合状态。所有输入、审批和进程管理都留给原客户端。
+在本机观察 Claude Code、Codex、Antigravity、pi、DeepSeek Harness（Web / Desktop）、OpenClaw（本机交互式 TUI）和 Hermes（本机交互式 CLI/TUI）。各端 Adapter 把原生信号送到同一个 Unix socket，Monitor Core 按实例归约，并输出每个 Session 的聚合状态。所有输入、审批和进程管理都留给原客户端。
 
 ## 跑通一个回合
 
@@ -49,7 +49,7 @@ await serve({ parentInput: process.stdin, harnesses: ['claude', 'codex', 'agy'] 
 
 ### 一键自动接入
 
-在 macOS 或 Linux 的仓库根目录直接运行一键接入命令（新克隆仓库尚未执行 `npm ci` 也可直接启动）。命令会自动探测本机 `PATH` 中已安装的 **Harness**（`claude`、`codex`、`agy`、`pi`、`dsh`），并通过 Desktop 的配置目录识别 DSH Desktop。接入程序按需安装依赖或编译校验器，预览待变更文件并在写入前备份至 `~/.agent-monitor/backups/<timestamp>/`。
+在 macOS 或 Linux 的仓库根目录直接运行一键接入命令（新克隆仓库尚未执行 `npm ci` 也可直接启动）。命令会自动探测本机 `PATH` 中已安装的 **Harness**（`claude`、`codex`、`agy`、`pi`、`dsh`、`openclaw`、`hermes`），并通过 Desktop 的配置目录识别 DSH Desktop。接入程序按需安装依赖或编译校验器，预览待变更文件并在写入前备份至 `~/.agent-monitor/backups/<timestamp>/`（OpenClaw 客户端密钥文件仅在 `~/.agent-monitor/openclaw/` 托管，卸载时直接清除而不写入备份）。
 
 ```sh
 npm run setup
@@ -78,6 +78,8 @@ node bin/agent-monitor.js uninstall
 | [DSH Web](docs/usage/dsh.md) | Web 配置自动加载只读插件，也支持临时 `--patch` | 读取当前 Agent 和待处理请求，重连时发送快照 |
 | [DSH Desktop](docs/usage/dsh.md) | 完全退出并重新打开应用，Desktop Host 自动加载插件 | 单独上报桌面会话和待处理请求 |
 | [pi](docs/usage/pi.md) | 在 pi 中加载只读 Extension | 从扩展内存发送快照，断线后自动重连 |
+| OpenClaw（本机交互式 TUI） | `openclaw tui --local` / `chat` 由托管只读插件直报；默认 `openclaw tui` 经显式启用的本机 Gateway WS 只读订阅（过滤 IM/WebChat/Cron/Heartbeat，含权威 `exec.approval` 审批态） | 连接本机 Gateway 时通过 `sessions.list` 与审批列表对账活跃 `mode: "tui"` 会话 |
+| Hermes（本机交互式 CLI/TUI） | 单目录纯 Python 标准库只读插件（`$HERMES_HOME/plugins/agent-monitor/`），自动静默跳过 Gateway、Cron 与非交互一次性命令 | 进程内常驻连接维护活跃会话，断线重连后补发快照 |
 
 - 在 Hook 配置中使用 Node 和脚本的绝对路径。用 `node -p process.execPath` 确认 Node 路径。`hook` 和 `statusline` 读取单次标准输入，观测端离线时直接退出。`AGENT_MONITOR_DISABLED=1` 可临时停用 Adapter。
 - Claude 和 Codex 的异步 Hook 默认预算为 200 毫秒。`claude -p` 和 `codex exec` 可能在异步回调前退出。需要观察完整回合时，在 `SessionStart`、`UserPromptSubmit`、`Stop`、`SessionEnd` 的宿主配置中移除 `async`，并在对应命令末尾加 `--sync`，例如 `node bin/agent-monitor.js hook codex --sync`。同步回调和 agy 的预算为 50 毫秒。高负载下，超时的回调会丢弃本次上报。
