@@ -111,7 +111,12 @@ export async function readJsonObjectFile(filePath) {
 export async function atomicWriteFile(filePath, content, options = {}) {
   const absPath = resolve(filePath)
   const dir = dirname(absPath)
-  await mkdir(dir, { recursive: true })
+  if (options.dirMode !== undefined) {
+    await mkdir(dir, { recursive: true, mode: options.dirMode })
+    await chmod(dir, options.dirMode)
+  } else {
+    await mkdir(dir, { recursive: true })
+  }
 
   let targetMode = options.mode
   if (targetMode === undefined) {

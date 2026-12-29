@@ -385,12 +385,11 @@ export async function applyPlan(plan, options = {}) {
       backups.push({ sourcePath: file.path, backupPath })
     }
 
-    if (file.action === 'create') {
-      await atomicWriteFile(file.path, file.content, { mode: file.mode })
-      created.push(file)
-    } else if (file.action === 'update') {
-      await atomicWriteFile(file.path, file.content, { mode: file.mode })
-      updated.push(file)
+    if (file.action === 'create' || file.action === 'update') {
+      const content = config.materializeContent ? await config.materializeContent(file) : file.content
+      await atomicWriteFile(file.path, content, { mode: file.mode, dirMode: file.dirMode })
+      if (file.action === 'create') created.push(file)
+      else updated.push(file)
     } else if (file.action === 'delete') {
       await safeDeleteFile(file.path)
       deleted.push(file)

@@ -1,6 +1,18 @@
-import { lstat } from 'node:fs/promises'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { readTextFile } from '../fs.js'
+import { lstat, unlink } from 'node:fs/promises'
+import { dirname, isAbsolute, join } from 'node:path'
+import {
+  buildGatewayObserverDocument,
+  buildGatewayObserverPlanPlaceholder,
+  checkNoSymlinkDir,
+  formatPairingRequiredGuidance,
+  generateDeviceIdentity,
+  parseGatewayObserverContent,
+  readGatewayStatus,
+  readNoSymlinkFile,
+  resolveGatewayObserverPaths,
+  resolveOpenClawConfigPaths,
+} from '../openclaw-gateway-state.js'
+import { readTextFile, safeRemoveEmptyDir } from '../fs.js'
 import { applyTextEdits, insertIntoContainer, parseJson5, removeFromContainer } from '../json5.js'
 
 const PLUGIN_ID = 'agent-monitor'
@@ -17,36 +29,9 @@ const CONFLICT = {
   reason: '检测到 openclaw.json 中已有手动配置的 agent-monitor 插件或受管条目被修改，请检查 plugins.load.paths。',
 }
 const SYMLINK_ERROR = 'OpenClaw 配置文件为符号链接，已安全跳过，请手动配置。'
-
-function expandHome(rawPath, homeDir) {
-  if (rawPath === '~') return homeDir
-  if (rawPath.startsWith('~/')) return join(homeDir, rawPath.slice(2))
-  return rawPath
-}
-
-function resolveOpenClawConfigPaths({ homeDir, env = {} }) {
-  const ocHomeRaw = env.OPENCLAW_HOME?.trim()
-  const ocHome = ocHomeRaw ? resolve(expandHome(ocHomeRaw, homeDir)) : resolve(homeDir)
-
-  const stateDirRaw = env.OPENCLAW_STATE_DIR?.trim()
-  const profileRaw = env.OPENCLAW_PROFILE?.trim()
-  const stateDir = stateDirRaw
-    ? resolve(expandHome(stateDirRaw, ocHome))
-    : join(ocHome, profileRaw ? `.openclaw-${profileRaw}` : '.openclaw')
-
-  const configPathRaw = env.OPENCLAW_CONFIG_PATH?.trim()
-  const configPath = configPathRaw
-    ? resolve(expandHome(configPathRaw, ocHome))
-    : join(stateDir, 'openclaw.json')
-
-  const configDir = dirname(configPath)
-  const configDirs = configDir === stateDir ? [stateDir] : [configDir, stateDir]
-
-  return {
-    configDirs,
-    configPath,
-  }
-}
+const OBSERVER_SYMLINK_ERROR = 'OpenClaw 本机 Gateway 订阅配置或目录为符号链接，已安全跳过。'
+const OBSERVER_INVALID_ERROR = '无法安全解析 OpenClaw 本机 Gateway 订阅配置，请检查 ~/.agent-monitor/openclaw/gateway-observer.json。'
+const OBSERVER_CONFLICT_ERROR = '检测到 ~/.agent-monitor/openclaw/gateway-observer.json 为非受管文件，已安全跳过。'
 
 async function readConfigSafe(filePath) {
   try {
@@ -311,12 +296,95 @@ function editOpenClawConfig(sourceText, desiredPath, exists) {
   }
 }
 
+async function inspectGatewayObserverFile(target, homeDir) {
+  const base = { path: target.path, role: target.role, exists: false, hasManagedConfig: false }
+  const dirCheck = await checkNoSymlinkDir(dirname(target.path))
+  if (!dirCheck.ok) {
+    return {
+      ...base,
+      exists: true,
+      status: 'invalid_config',
+      reason: dirCheck.kind === 'symlink' ? OBSERVER_SYMLINK_ERROR : OBSERVER_INVALID_ERROR,
+    }
+  }
+
+  const read = await readNoSymlinkFile(target.path)
+  if (!read.exists) {
+    return {
+      ...base,
+      exists: false,
+      status: 'not_installed',
+      hasManagedConfig: false,
+      data: {
+        setup: buildGatewayObserverPlanPlaceholder(),
+        uninstall: null,
+        original: undefined,
+        originalMode: undefined,
+      },
+    }
+  }
+
+  if (!read.ok) {
+    return {
+      ...base,
+      exists: true,
+      status: 'invalid_config',
+      reason: read.kind === 'symlink' ? OBSERVER_SYMLINK_ERROR : OBSERVER_INVALID_ERROR,
+    }
+  }
+
+  const parsed = parseGatewayObserverContent(read.content)
+  if (parsed.kind === 'invalid') {
+    return {
+      ...base,
+      exists: true,
+      status: 'invalid_config',
+      reason: OBSERVER_INVALID_ERROR,
+    }
+  }
+  if (parsed.kind === 'conflict') {
+    return {
+      ...base,
+      exists: true,
+      status: 'conflict',
+      reason: OBSERVER_CONFLICT_ERROR,
+    }
+  }
+
+  const gatewayStatus = await readGatewayStatus(homeDir)
+  const pairingGuidance = formatPairingRequiredGuidance(gatewayStatus)
+
+  return {
+    ...base,
+    exists: true,
+    status: parsed.kind,
+    hasManagedConfig: true,
+    ...(pairingGuidance ? { manualGuidance: pairingGuidance } : {}),
+    data: {
+      setup: parsed.desiredContent,
+      uninstall: null,
+      original: read.content,
+      originalMode: read.mode,
+    },
+  }
+}
+
+function combineStatuses(files) {
+  if (files.some(f => f.status === 'invalid_config')) return 'invalid_config'
+  if (files.some(f => f.status === 'conflict')) return 'conflict'
+  if (files.every(f => f.status === 'installed')) return 'installed'
+  if (files.every(f => f.status === 'not_installed')) return 'not_installed'
+  if (files.some(f => f.status === 'not_installed')) return 'partial'
+  return 'outdated'
+}
+
 export function createOpenClawHarness(meta) {
-  function planConfigFile(source, operation) {
+  function planTargetFile(source, operation) {
     const { data, ...file } = source
     const content = data?.[operation]
     const skip = file.status === 'conflict' || file.status === 'invalid_config'
     const noop = operation === 'setup' ? file.status === 'installed' : !file.hasManagedConfig
+    const isObserver = file.role === 'gateway-observer'
 
     const target = {
       role: file.role,
@@ -334,10 +402,15 @@ export function createOpenClawHarness(meta) {
     } else {
       target.action = content === null ? 'delete' : file.exists ? 'update' : 'create'
       target.mode = 0o600
+      if (isObserver) target.dirMode = 0o700
       target.originalMode = data.originalMode
-      target.summary = operation === 'setup'
-        ? `在 openclaw.json 中注册 ${meta.shortLabel} 本地只读插件`
-        : `从 openclaw.json 中移除 ${meta.shortLabel} 本地只读插件`
+      target.summary = isObserver
+        ? (operation === 'setup'
+          ? `启用 ${meta.shortLabel} 本机 Gateway WS 只读订阅并生成客户端身份`
+          : `关闭并清理 ${meta.shortLabel} 本机 Gateway WS 订阅状态与客户端身份`)
+        : (operation === 'setup'
+          ? `在 openclaw.json 中注册 ${meta.shortLabel} 本地只读插件`
+          : `从 openclaw.json 中移除 ${meta.shortLabel} 本地只读插件`)
       target.redactContent = true
       target.content = content
       target.original = data.original
@@ -346,7 +419,24 @@ export function createOpenClawHarness(meta) {
     return target
   }
 
-  function summarizeOperation(files, operation) {
+  function planOperation(inspected, operation) {
+    if (inspected.status === 'conflict') {
+      const fallbackReason = inspected.files.find(f => f.reason)?.reason ?? CONFLICT.reason
+      return {
+        status: 'conflict',
+        files: inspected.files.map(file => ({
+          role: file.role,
+          path: file.path,
+          exists: file.exists,
+          action: 'skip',
+          status: 'conflict',
+          reason: file.reason ?? fallbackReason,
+          ...(file.manualGuidance !== undefined ? { manualGuidance: file.manualGuidance } : {}),
+        })),
+      }
+    }
+
+    const files = inspected.files.map(file => planTargetFile(file, operation))
     if (files.some(f => f.status === 'invalid_config')) {
       return { status: 'invalid_config', files }
     }
@@ -367,46 +457,76 @@ export function createOpenClawHarness(meta) {
 
     resolvePaths(context) {
       const { configDirs, configPath } = resolveOpenClawConfigPaths(context)
+      const { observerPath } = resolveGatewayObserverPaths(context)
       return {
         configDirs,
-        targetFiles: [{ role: 'config', path: configPath }],
+        targetFiles: [
+          { role: 'config', path: configPath },
+          { role: 'gateway-observer', path: observerPath },
+        ],
       }
     },
 
     async inspect(targetFiles, context) {
-      const configTarget = targetFiles[0]
-      const read = await readConfigSafe(configTarget.path)
+      const [configTarget, observerTarget] = targetFiles
+      const [read, observerFile] = await Promise.all([
+        readConfigSafe(configTarget.path),
+        inspectGatewayObserverFile(observerTarget, context.homeDir),
+      ])
+
       const base = { path: configTarget.path, role: configTarget.role, exists: read.exists, hasManagedConfig: false }
-
+      let configFile
       if (read.exists && !read.ok) {
-        const file = { ...base, status: 'invalid_config', reason: read.error }
-        return { status: file.status, files: [file] }
+        configFile = { ...base, status: 'invalid_config', reason: read.error }
+      } else {
+        const desiredPluginPath = join(context.repoDir, PLUGIN_REL_PATH)
+        const change = editOpenClawConfig(read.content ?? '', desiredPluginPath, read.exists)
+        configFile = {
+          ...base,
+          status: change.status,
+          ...(change.reason !== undefined ? { reason: change.reason } : {}),
+          ...(change.manualGuidance !== undefined ? { manualGuidance: change.manualGuidance } : {}),
+          hasManagedConfig: change.status === 'installed' || change.status === 'outdated',
+          data: { ...change, original: read.content, originalMode: read.mode },
+        }
       }
 
-      const desiredPluginPath = join(context.repoDir, PLUGIN_REL_PATH)
-      const change = editOpenClawConfig(read.content ?? '', desiredPluginPath, read.exists)
-      const file = {
-        ...base,
-        status: change.status,
-        ...(change.reason !== undefined ? { reason: change.reason } : {}),
-        ...(change.manualGuidance !== undefined ? { manualGuidance: change.manualGuidance } : {}),
-        hasManagedConfig: change.status === 'installed' || change.status === 'outdated',
-        data: { ...change, original: read.content, originalMode: read.mode },
-      }
-      return { status: file.status, files: [file] }
+      const files = [configFile, observerFile]
+      return { status: combineStatuses(files), files }
     },
 
     planSetup(inspected) {
-      const plannedFiles = inspected.files.map(file => planConfigFile(file, 'setup'))
-      return summarizeOperation(plannedFiles, 'setup')
+      return planOperation(inspected, 'setup')
     },
 
     planUninstall(inspected) {
-      const plannedFiles = inspected.files.map(file => planConfigFile(file, 'uninstall'))
-      return summarizeOperation(plannedFiles, 'uninstall')
+      return planOperation(inspected, 'uninstall')
+    },
+
+    async materializeContent(file) {
+      if (file.role === 'gateway-observer' && file.action === 'create') {
+        return buildGatewayObserverDocument(generateDeviceIdentity())
+      }
+      return file.content
     },
 
     async verify(file) {
+      if (file.role === 'gateway-observer') {
+        const dirCheck = await checkNoSymlinkDir(dirname(file.path))
+        if (!dirCheck.ok) {
+          throw new Error(`${meta.shortLabel} 配置已变化，请重新预览。`)
+        }
+        const current = await readNoSymlinkFile(file.path)
+        if (
+          !Object.hasOwn(file, 'original') ||
+          current.exists !== file.exists ||
+          (current.exists && (!current.ok || current.content !== file.original || current.mode !== file.originalMode))
+        ) {
+          throw new Error(`${meta.shortLabel} 配置已变化，请重新预览。`)
+        }
+        return
+      }
+
       const current = await readConfigSafe(file.path)
       if (
         !Object.hasOwn(file, 'original') ||
@@ -414,6 +534,25 @@ export function createOpenClawHarness(meta) {
         (current.exists && (!current.ok || current.content !== file.original || current.mode !== file.originalMode))
       ) {
         throw new Error(`${meta.shortLabel} 配置已变化，请重新预览。`)
+      }
+    },
+
+    async afterDelete(deletedFiles) {
+      for (const file of deletedFiles) {
+        if (file.role !== 'gateway-observer') continue
+        const observerDir = dirname(file.path)
+        const dirCheck = await checkNoSymlinkDir(observerDir)
+        if (!dirCheck.exists || !dirCheck.ok) continue
+        const statusPath = join(observerDir, 'gateway-status.json')
+        try {
+          const statusInfo = await lstat(statusPath)
+          if (!statusInfo.isSymbolicLink() && statusInfo.isFile()) {
+            await unlink(statusPath)
+          }
+        } catch {
+          // Ignore absent or already-removed diagnostic status file.
+        }
+        await safeRemoveEmptyDir(observerDir)
       }
     },
 

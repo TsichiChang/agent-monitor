@@ -1,5 +1,6 @@
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
+import { watchOpenClawGateway } from './adapters/openclaw-gateway.js'
 import { MonitorCore } from './core.js'
 import { watch } from './observe.js'
 import { probeProcessAsync } from './process.js'
@@ -9,6 +10,7 @@ import { listen } from './transport.js'
 // Only an embedded monitor ties its lifetime to a parent pipe and runs scanners.
 export async function serve({
   path, harnesses = [], scanners = [], scanIntervalMs, parentInput, output = process.stdout,
+  homeDir, env, openclawGateway,
 } = {}) {
   if (parentInput?.readableEnded || parentInput?.destroyed || output.destroyed || output.writableEnded) return
   const controller = new AbortController()
@@ -109,6 +111,16 @@ export async function serve({
     const watchers = [...new Set(harnesses)].map(harness => watch(harness, options))
     // Host-managed profiles have independent caches and reconciliation scopes.
     for (const scanner of scanners) watchers.push(watch(scanner.harness, { ...options, scanner }))
+    if (openclawGateway !== false) {
+      const gwOptions = typeof openclawGateway === 'object' && openclawGateway !== null ? openclawGateway : {}
+      watchers.push(watchOpenClawGateway({
+        path,
+        signal,
+        homeDir: gwOptions.homeDir ?? homeDir,
+        env: gwOptions.env ?? env,
+        ...gwOptions,
+      }))
+    }
     settled = Promise.allSettled(watchers)
     publish()
     syncTickTimer()

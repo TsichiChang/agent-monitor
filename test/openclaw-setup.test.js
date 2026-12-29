@@ -39,6 +39,8 @@ async function fixture(t, original, { envOverrides = {}, mode = 0o600 } = {}) {
       : env.OPENCLAW_HOME
         ? join(env.OPENCLAW_HOME, '.openclaw', 'openclaw.json')
         : join(homeDir, '.openclaw', 'openclaw.json')
+  const observerFile = join(homeDir, '.agent-monitor', 'openclaw', 'gateway-observer.json')
+  const statusFile = join(homeDir, '.agent-monitor', 'openclaw', 'gateway-status.json')
   const repoDir = join(homeDir, 'Deck "dev" #1')
   if (original !== undefined) {
     await mkdir(dirname(defaultFile), { recursive: true })
@@ -57,47 +59,88 @@ async function fixture(t, original, { envOverrides = {}, mode = 0o600 } = {}) {
   return {
     homeDir,
     file: defaultFile,
+    observerFile,
+    statusFile,
     ctx,
     inspect,
     status,
     read: () => readFile(defaultFile, 'utf8'),
+    readObserver: () => readFile(observerFile, 'utf8'),
   }
 }
 
-test('OpenClaw setup creates fresh config with 0600 mode, relocates runtime path, and deletes only if still empty on uninstall', async t => {
-  const { ctx, status, file, read } = await fixture(t)
+test('OpenClaw setup creates fresh config and gateway-observer Ed25519 identity with 0600 mode, preserves identity on relocate, and cleans up symmetrically on uninstall', async t => {
+  const { ctx, status, file, observerFile, statusFile, read, readObserver } = await fixture(t)
   assert.equal(await status(), 'not_installed')
 
   const plan = await planSetup(ctx)
-  assert.equal(plan.files.length, 1)
-  assert.equal(plan.files[0].path, file)
-  assert.equal(plan.files[0].action, 'create')
-  assert.equal(plan.files[0].redactContent, true)
-  assert.equal(JSON.parse(JSON.stringify(plan.files[0])).content, undefined)
+  assert.equal(plan.files.length, 2)
+  const configPlan = plan.files.find(f => f.role === 'config')
+  const observerPlan = plan.files.find(f => f.role === 'gateway-observer')
+  assert.equal(configPlan?.path, file)
+  assert.equal(configPlan?.action, 'create')
+  assert.equal(configPlan?.redactContent, true)
+  assert.equal(JSON.parse(JSON.stringify(configPlan)).content, undefined)
+  assert.equal(observerPlan?.path, observerFile)
+  assert.equal(observerPlan?.action, 'create')
+  assert.equal(observerPlan?.redactContent, true)
+  assert.equal(JSON.parse(JSON.stringify(observerPlan)).content, undefined)
 
   // dryRun writes nothing
   await applyPlan(plan, { dryRun: true })
   await assert.rejects(stat(file), { code: 'ENOENT' })
+  await assert.rejects(stat(observerFile), { code: 'ENOENT' })
 
-  await applyPlan(plan)
+  const applied = await applyPlan(plan)
+  assert.doesNotMatch(JSON.stringify(applied), /BEGIN PRIVATE KEY/)
   assert.equal((await stat(file)).mode & 0o777, 0o600)
+  assert.equal((await stat(observerFile)).mode & 0o777, 0o600)
   assert.equal(await status(), 'installed')
   assert.equal((await planSetup(ctx)).hasChanges, false)
   assert.match(await read(), /src\/adapters\/openclaw-plugin/)
 
-  // Runtime path relocation: outdated -> installed
+  // Verify valid Ed25519 read-only client identity without any gateway auth token persisted
+  const identity = JSON.parse(await readObserver())
+  assert.equal(identity.managedBy, 'agent-monitor')
+  assert.equal(identity.enabled, true)
+  assert.deepEqual(identity.scopes, ['operator.read', 'operator.approvals'])
+  assert.match(identity.device.id, /^[a-f0-9]{64}$/)
+  assert.match(identity.device.publicKey, /^[A-Za-z0-9_-]{43}$/)
+  assert.match(identity.device.privateKeyPem, /BEGIN PRIVATE KEY/)
+  assert.equal(Object.hasOwn(identity, 'token'), false)
+  assert.equal(Object.hasOwn(identity, 'auth'), false)
+
+  // Runtime path relocation updates openclaw.json while preserving paired Ed25519 device identity
   ctx.repoDir += ' moved'
   assert.equal(await status(), 'outdated')
   const updatePlan = await planSetup(ctx)
   assert.equal(updatePlan.needsBackup, true)
+  assert.equal(updatePlan.files.find(f => f.role === 'config')?.action, 'update')
+  assert.equal(updatePlan.files.find(f => f.role === 'gateway-observer')?.action, 'noop')
   const updated = await applyPlan(updatePlan)
   assert.equal(updated.backups.length, 1)
   assert.equal(await status(), 'installed')
   assert.ok((await read()).includes(JSON.stringify(join(ctx.repoDir, 'src/adapters/openclaw-plugin'))))
+  assert.deepEqual(JSON.parse(await readObserver()), identity, 'Relocating runtime path must preserve device identity')
 
-  // Uninstall removes file created empty by setup
-  await applyPlan(await planUninstall(ctx))
+  // Simulate non-secret diagnostic status file present prior to uninstall
+  await writeFile(statusFile, JSON.stringify({
+    schemaVersion: 1,
+    status: 'pairing_required',
+    requestId: 'req-cleanup-1',
+    updatedAt: '2026-12-29T12:05:00.000Z',
+  }), { mode: 0o600 })
+
+  // Uninstall removes both managed files, cleans up diagnostic status file and empty ~/.agent-monitor/openclaw dir
+  const uninstallPlan = await planUninstall(ctx)
+  assert.equal(uninstallPlan.files.find(f => f.role === 'config')?.action, 'delete')
+  assert.equal(uninstallPlan.files.find(f => f.role === 'gateway-observer')?.action, 'delete')
+  const removed = await applyPlan(uninstallPlan)
+  assert.doesNotMatch(JSON.stringify(removed), /BEGIN PRIVATE KEY/)
   await assert.rejects(stat(file), { code: 'ENOENT' })
+  await assert.rejects(stat(observerFile), { code: 'ENOENT' })
+  await assert.rejects(stat(statusFile), { code: 'ENOENT' })
+  await assert.rejects(stat(dirname(observerFile)), { code: 'ENOENT' })
   assert.equal((await planUninstall(ctx)).hasChanges, false)
 })
 
@@ -287,7 +330,8 @@ test('OpenClaw rejects symlinks and corrupted JSON5 safely without leaking secre
     const applied = await executeSetupRpc({ ...baseReq, action: 'apply-setup' })
     assert.equal(validators.apply(applied), true, JSON.stringify(validators.apply.errors))
     assert.doesNotMatch(JSON.stringify(applied), /SECRET_/)
-    assert.deepEqual(applied.applied.skipped.map(f => f.harness), ['openclaw'])
+    assert.ok(applied.applied.skipped.every(f => f.harness === 'openclaw'))
+    assert.equal(applied.applied.skipped.length, 2)
     assert.deepEqual(applied.applied.created.map(f => f.harness), ['claude'])
     assert.equal(await read(), broken, 'Corrupt openclaw.json must remain byte-for-byte untouched')
   }
@@ -464,4 +508,89 @@ test('OpenClaw CLI setup, status and uninstall work end-to-end with schema-valid
   run('uninstall', '--yes')
   assert.match(run('status'), /openclaw: not_installed/)
   await assert.rejects(stat(file), { code: 'ENOENT' })
+})
+
+test('OpenClaw gateway-observer handles partial upgrade, symlink/conflict guards, pairing required manualGuidance, and never persists gateway token', async t => {
+  const validators = await compileSetupRpcValidators()
+  const original = `{
+  gateway: {
+    mode: 'local',
+    port: 18789,
+    auth: {
+      mode: 'token',
+      token: 'SECRET_GATEWAY_TOKEN_NEVER_PERSIST',
+    },
+  },
+}\n`
+  const { homeDir, ctx, observerFile, statusFile, inspect, status, readObserver } = await fixture(t, original)
+
+  // Install both files
+  await applyPlan(await planSetup(ctx))
+  assert.equal(await status(), 'installed')
+  assert.doesNotMatch(await readObserver(), /SECRET_GATEWAY_TOKEN_NEVER_PERSIST/)
+
+  // Simulate pairing_required status with requestId -> inspect & setup-rpc surface openclaw devices approve
+  await writeFile(statusFile, JSON.stringify({
+    schemaVersion: 1,
+    status: 'pairing_required',
+    requestId: 'req-pair-42',
+    updatedAt: '2026-12-29T12:10:00.000Z',
+  }), { mode: 0o600 })
+
+  const rpcBase = {
+    homeDir,
+    repoDir: ctx.repoDir,
+    nodePath: process.execPath,
+    pathEnv: '',
+    isolateEnv: true,
+    harnesses: ['openclaw'],
+  }
+  const pairingInspect = await executeSetupRpc({ ...rpcBase, action: 'inspect' })
+  assert.equal(validators.inspection(pairingInspect), true, JSON.stringify(validators.inspection.errors))
+  const ocPairing = pairingInspect.harnesses[0]
+  assert.equal(ocPairing.status, 'installed')
+  assert.ok(ocPairing.manualGuidance.some(g => g.includes('openclaw devices approve req-pair-42')))
+  assert.doesNotMatch(JSON.stringify(pairingInspect), /SECRET_GATEWAY_TOKEN_NEVER_PERSIST/)
+  assert.doesNotMatch(JSON.stringify(pairingInspect), /BEGIN PRIVATE KEY/)
+
+  // Simulate pairing_required without requestId (or invalid requestId containing secret-like chars)
+  await writeFile(statusFile, JSON.stringify({
+    schemaVersion: 1,
+    status: 'pairing_required',
+    requestId: 'bad token SECRET_GATEWAY_TOKEN_NEVER_PERSIST',
+    updatedAt: '2026-12-29T12:11:00.000Z',
+  }), { mode: 0o600 })
+  const fallbackInspect = await inspect()
+  assert.ok(fallbackInspect.manualGuidance.some(g => g.includes('openclaw devices approve')))
+  assert.doesNotMatch(JSON.stringify(fallbackInspect), /SECRET_GATEWAY_TOKEN_NEVER_PERSIST/)
+
+  // Removing gateway-observer.json while openclaw.json stays installed produces partial status and setup finishes it
+  await rm(observerFile)
+  assert.equal(await status(), 'partial')
+  const partialPlan = await planSetup(ctx)
+  assert.equal(partialPlan.files.find(f => f.role === 'config')?.action, 'noop')
+  assert.equal(partialPlan.files.find(f => f.role === 'gateway-observer')?.action, 'create')
+  await applyPlan(partialPlan)
+  assert.equal(await status(), 'installed')
+
+  // Unmanaged file at gateway-observer.json -> conflict, skips safely
+  await writeFile(observerFile, JSON.stringify({ custom: 'SECRET_UNMANAGED_OBS' }), { mode: 0o600 })
+  assert.equal(await status(), 'conflict')
+  const conflictPlan = await planSetup(ctx)
+  assert.equal(conflictPlan.hasChanges, false)
+  assert.ok(conflictPlan.files.every(f => f.action === 'skip'))
+  assert.doesNotMatch(JSON.stringify(conflictPlan), /SECRET_UNMANAGED_OBS/)
+
+  // Symlink at gateway-observer.json -> invalid_config, skips safely without touching target
+  const external = join(homeDir, 'external-observer.json')
+  await writeFile(external, '{"secret":"SECRET_OBS_SYMLINK"}', { mode: 0o600 })
+  await rm(observerFile)
+  await symlink(external, observerFile)
+  assert.equal(await status(), 'invalid_config')
+  const symPlan = await planSetup(ctx)
+  assert.equal(symPlan.hasChanges, false)
+  assert.ok(symPlan.files.every(f => f.action === 'skip'))
+  await applyPlan(symPlan)
+  assert.equal(await readFile(external, 'utf8'), '{"secret":"SECRET_OBS_SYMLINK"}')
+  assert.doesNotMatch(JSON.stringify(symPlan), /SECRET_OBS_SYMLINK/)
 })
