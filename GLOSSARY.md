@@ -1,13 +1,13 @@
 # Agent Monitor
 
-跨 Harness AI Coding Agent 单向只读观测与状态机适配协议的统一领域词表，用于约束多端运行态翻译、状态归约与多 Agent 聚合的共同语言。
+跨 Harness AI Agent 单向只读观测与状态机适配协议的统一领域词表，用于约束多端运行态翻译、状态归约与多 Agent 聚合的共同语言。
 
 ## Language
 
 ### Core Concepts
 
 **Harness**:
-被观测的 AI Coding Agent 运行时宿主或工具形态（如 `claude`、`codex`、`agy`、`pi`、`dsh` 和 `dsh-desktop`），本身独立运行且不由协议托管。
+被观测的 AI Agent 工具或运行形态（如 `claude`、`codex`、`agy`、`pi`、`dsh`、`dsh-desktop` 和 `hermes` 等），本身独立运行且不由协议托管。
 _Avoid_: CLI, runtime, backend, agent tool
 
 **Agent Instance**:

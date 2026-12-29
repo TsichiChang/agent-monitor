@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { chmod, copyFile, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, lstat, mkdir, readFile, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 export function isPlainObject(value) {
@@ -138,4 +138,23 @@ export async function atomicWriteFile(filePath, content, options = {}) {
 
 export async function safeDeleteFile(filePath) {
   await unlink(resolve(filePath))
+}
+
+export async function safeRemoveEmptyDir(dirPath) {
+  const absDir = resolve(dirPath)
+  let info
+  try {
+    info = await lstat(absDir)
+  } catch (error) {
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) return false
+  try {
+    await rmdir(absDir)
+    return true
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTEMPTY' || error.code === 'EEXIST') return false
+    throw error
+  }
 }

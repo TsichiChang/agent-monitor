@@ -352,6 +352,14 @@ export async function applyPlan(plan, options = {}) {
   const noop = []
   const backups = []
 
+  if (!dryRun) {
+    for (const file of plan.files) {
+      if (file.action === 'skip' || file.action === 'noop') continue
+      const config = getHarnessConfig(file.harness)
+      if (config.verify) await config.verify(file)
+    }
+  }
+
   for (const file of plan.files) {
     if (file.action === 'skip') {
       skipped.push(file)
@@ -386,6 +394,22 @@ export async function applyPlan(plan, options = {}) {
     } else if (file.action === 'delete') {
       await safeDeleteFile(file.path)
       deleted.push(file)
+    }
+  }
+
+  if (!dryRun && deleted.length > 0) {
+    const deletedByHarness = new Map()
+    for (const file of deleted) {
+      let list = deletedByHarness.get(file.harness)
+      if (!list) {
+        list = []
+        deletedByHarness.set(file.harness, list)
+      }
+      list.push(file)
+    }
+    for (const [harnessId, harnessDeleted] of deletedByHarness) {
+      const config = getHarnessConfig(harnessId)
+      if (config.afterDelete) await config.afterDelete(harnessDeleted)
     }
   }
 
