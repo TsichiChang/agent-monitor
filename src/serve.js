@@ -2,7 +2,7 @@ import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { MonitorCore } from './core.js'
 import { watch } from './observe.js'
-import { probeProcess } from './process.js'
+import { probeProcessAsync } from './process.js'
 import { listen } from './transport.js'
 
 // Consumers read NDJSON on stdout. The ingest socket remains strictly one-way.
@@ -11,12 +11,23 @@ export async function serve({
   path, harnesses = [], scanners = [], scanIntervalMs, parentInput, output = process.stdout,
 } = {}) {
   if (parentInput?.readableEnded || parentInput?.destroyed || output.destroyed || output.writableEnded) return
-  const core = new MonitorCore({ probe: probeProcess })
   const controller = new AbortController()
   const { signal } = controller
   let previous
   let blocked = false
   let queued = false
+  let inIngest = false
+  let timer
+
+  const core = new MonitorCore({
+    probe: probeProcessAsync,
+    onChange() {
+      if (!inIngest) {
+        publish()
+        syncTickTimer()
+      }
+    },
+  })
 
   function publish() {
     if (signal.aborted || blocked || previous === core.revision) return
@@ -35,12 +46,28 @@ export async function serve({
     queueMicrotask(() => {
       queued = false
       publish()
+      syncTickTimer()
     })
+  }
+
+  function syncTickTimer() {
+    const needsTick = !signal.aborted && (core.hasPendingTickWork || blocked)
+    if (needsTick && !timer) {
+      timer = setInterval(() => {
+        core.tick()
+        publish()
+        syncTickTimer()
+      }, 100)
+    } else if (!needsTick && timer) {
+      clearInterval(timer)
+      timer = undefined
+    }
   }
 
   function resume() {
     blocked = false
     publish()
+    syncTickTimer()
   }
 
   const stop = () => controller.abort()
@@ -55,23 +82,28 @@ export async function serve({
   parentInput?.resume()
 
   let endpoint
-  let timer
   let settled
   try {
     endpoint = await listen({
       ingest(frame, id) {
-        core.ingest(frame, id)
+        inIngest = true
+        try {
+          core.ingest(frame, id)
+        } finally {
+          inIngest = false
+        }
         if (frame?.type === 'state.snapshot' && frame.payload?.sync_id) publishSnapshots()
         else publish()
+        syncTickTimer()
       },
-      eof(id) { core.eof(id); publish() },
+      eof(id) {
+        core.eof(id)
+        publish()
+        syncTickTimer()
+      },
       record(counter) { core.record(counter) },
     }, { path })
     if (signal.aborted) return
-    timer = setInterval(() => {
-      core.tick()
-      publish()
-    }, 100)
 
     const options = { signal, path, intervalMs: scanIntervalMs, retryInitialScan: true }
     const watchers = [...new Set(harnesses)].map(harness => watch(harness, options))
@@ -79,10 +111,12 @@ export async function serve({
     for (const scanner of scanners) watchers.push(watch(scanner.harness, { ...options, scanner }))
     settled = Promise.allSettled(watchers)
     publish()
+    syncTickTimer()
     await stopped
   } finally {
     stop()
     clearInterval(timer)
+    timer = undefined
     output.off('drain', resume)
     parentInput?.pause()
     // A running CLI scan can take seconds. Do not delay closing the socket

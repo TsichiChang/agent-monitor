@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { open, readdir, readFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
-import { fingerprint as identifyProcess } from '../../process.js'
+import { fingerprintAsync as identifyProcess } from '../../process.js'
 import { identifier, internalAgent } from '../claude.js'
 import { pickText, prefixed, profileDirectory, text, utcTime } from '../shared.js'
 
@@ -44,7 +44,7 @@ async function readOptionalJson(path) {
 
 async function readHostRegistration(row, configDir, fingerprint) {
   if (!Number.isSafeInteger(row.pid) || row.pid < 1) return {}
-  const host = fingerprint(row.pid)
+  const host = await fingerprint(row.pid)
   const entry = await readOptionalJson(join(configDir, 'sessions', `${row.pid}.json`))
   if (!entry) return { host }
   if (entry.pid !== row.pid || entry.sessionId !== row.sessionId) return {}

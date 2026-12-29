@@ -3,7 +3,7 @@ import { constants, existsSync } from 'node:fs'
 import { open, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
-import { fingerprint } from '../../process.js'
+import { fingerprintAsync } from '../../process.js'
 import { openReadOnlyDatabase } from '../database.js'
 import { profileDirectory } from '../shared.js'
 import { instance, internal, threadDetails, timestamp, turnState } from './common.js'
@@ -236,14 +236,13 @@ async function readLatestTurn(row, latestTurnQuery) {
   return turn
 }
 
-function buildDiskSnapshot(row, turn, pid, scannedAt, lifecycle = 'alive') {
+function buildDiskSnapshot(row, turn, processInfo, scannedAt, lifecycle = 'alive') {
   const state = turn?.status === 'initialized'
     ? { primary_state: 'idle', reason: 'initialized' }
     : turnState(turn)
   if (!state) throw new Error('Missing Codex turn history')
   if (turn.interrupted) state.reason = 'user_interrupted'
 
-  const processInfo = fingerprint(pid, true)
   const details = threadDetails(row)
   const blind_spots = ['background_tasks']
   if (details.topology?.participation && !details.topology.parent_instance_id) {
@@ -308,7 +307,8 @@ async function scanWriters(writers, stateDb, historyDb, scannedAt, previousSnaps
       const row = readThreadRow(threadQuery, threadId)
       if (!row) continue
       turn = await readLatestTurn(row, latestTurnQuery)
-      snapshots.push(buildDiskSnapshot(row, turn, pid, scannedAt))
+      const processInfo = await fingerprintAsync(pid, true)
+      snapshots.push(buildDiskSnapshot(row, turn, processInfo, scannedAt))
     } catch (error) {
       // A process may hold locks for transient threads that never enter the
       // index, or a rollout may be mid-write. Keep readable writers and
@@ -338,10 +338,12 @@ async function scanWriters(writers, stateDb, historyDb, scannedAt, previousSnaps
   return { snapshots, scope: hasIncomplete ? 'partial' : 'full' }
 }
 
-export async function scan({ home = profileDirectory('codex'), signal, previousSnapshots } = {}) {
+export async function scan({ home = profileDirectory('codex'), signal, previousSnapshots, listWriters = listActiveWriters } = {}) {
   const scannedAt = new Date().toISOString()
-  const writers = await listActiveWriters(home, signal)
-  const stateDb = openReadOnlyDatabase(join(home, 'state_5.sqlite'))
+  const writers = await listWriters(home, signal)
+  const statePath = join(home, 'state_5.sqlite')
+  if (writers.size === 0 && existsSync(statePath)) return { snapshots: [], scope: 'full' }
+  const stateDb = openReadOnlyDatabase(statePath)
   let historyDb
   try {
     const historyPath = join(home, 'thread_history_1.sqlite')

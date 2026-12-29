@@ -1,0 +1,303 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-monitor.dev/schemas/v1/setup-rpc.schema.json",
+  "title": "Agent Monitor v1 Setup RPC Contract",
+  "description": "JSON request/response contract between AgentDeck (AgentMonitorSetup.swift) and Vendor/agent-monitor (src/setup/rpc.js).",
+  "oneOf": [
+    { "$ref": "#/$defs/SetupRpcRequest" },
+    { "$ref": "#/$defs/SetupInspectionResponse" },
+    { "$ref": "#/$defs/SetupPlanResponse" },
+    { "$ref": "#/$defs/SetupApplyResponse" }
+  ],
+  "$defs": {
+    "SetupRpcAction": {
+      "type": "string",
+      "enum": [
+        "inspect",
+        "plan-setup",
+        "planSetup",
+        "apply-setup",
+        "applySetup",
+        "plan-uninstall",
+        "planUninstall",
+        "apply-uninstall",
+        "applyUninstall"
+      ]
+    },
+    "SetupRpcRequest": {
+      "type": "object",
+      "required": ["action"],
+      "properties": {
+        "action": { "$ref": "#/$defs/SetupRpcAction" },
+        "homeDir": { "type": "string" },
+        "repoDir": { "type": "string" },
+        "nodePath": { "type": "string" },
+        "bunPath": { "type": ["string", "null"] },
+        "pathEnv": { "type": "string" },
+        "harnesses": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/Harness" }
+        },
+        "runtime": { "type": "string", "enum": ["node", "bun"] },
+        "sync": { "type": "boolean" },
+        "isolateEnv": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "HealthStatus": {
+      "type": "string",
+      "enum": [
+        "installed",
+        "not_installed",
+        "outdated",
+        "partial",
+        "conflict",
+        "invalid_config"
+      ]
+    },
+    "FileAction": {
+      "type": "string",
+      "enum": ["create", "update", "delete", "noop", "skip"]
+    },
+    "ConfigDirState": {
+      "type": "object",
+      "required": ["path", "exists"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "exists": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "FileInspection": {
+      "type": "object",
+      "required": ["role", "path", "exists", "status", "hasManagedConfig"],
+      "properties": {
+        "role": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 },
+        "exists": { "type": "boolean" },
+        "status": { "$ref": "#/$defs/HealthStatus" },
+        "hasManagedConfig": { "type": "boolean" },
+        "reason": { "type": "string" },
+        "manualGuidance": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "IssueDetail": {
+      "type": "object",
+      "required": ["path"],
+      "properties": {
+        "role": { "type": "string" },
+        "path": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string" },
+        "manualGuidance": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "HarnessInspection": {
+      "type": "object",
+      "required": [
+        "harness",
+        "executablePath",
+        "usesCLI",
+        "configDirs",
+        "hasConfigDir",
+        "defaultSelected",
+        "status",
+        "hasManagedConfig",
+        "files",
+        "conflicts",
+        "invalidFiles",
+        "manualGuidance"
+      ],
+      "properties": {
+        "harness": { "$ref": "common.schema.json#/$defs/Harness" },
+        "executablePath": { "type": ["string", "null"] },
+        "usesCLI": { "type": "boolean" },
+        "configDirs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ConfigDirState" }
+        },
+        "hasConfigDir": { "type": "boolean" },
+        "defaultSelected": { "type": "boolean" },
+        "status": { "$ref": "#/$defs/HealthStatus" },
+        "hasManagedConfig": { "type": "boolean" },
+        "files": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FileInspection" }
+        },
+        "conflicts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/IssueDetail" }
+        },
+        "invalidFiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/IssueDetail" }
+        },
+        "manualGuidance": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "RepoStatus": {
+      "type": "object",
+      "required": ["status", "repoDir", "hasNodeModules", "hasValidators"],
+      "properties": {
+        "status": { "type": "string", "enum": ["ready", "missing_dependencies", "missing_validators"] },
+        "repoDir": { "type": "string", "minLength": 1 },
+        "hasNodeModules": { "type": "boolean" },
+        "hasValidators": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "SetupInspectionResponse": {
+      "type": "object",
+      "required": ["repo", "nodePath", "bunPath", "runtime", "sync", "harnesses"],
+      "properties": {
+        "repo": { "$ref": "#/$defs/RepoStatus" },
+        "nodePath": { "type": "string", "minLength": 1 },
+        "bunPath": { "type": ["string", "null"] },
+        "runtime": { "type": "string", "enum": ["node", "bun"] },
+        "sync": { "type": "boolean" },
+        "harnesses": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/HarnessInspection" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PlannedFile": {
+      "type": "object",
+      "required": ["harness", "role", "path", "exists", "action", "status"],
+      "properties": {
+        "harness": { "$ref": "common.schema.json#/$defs/Harness" },
+        "role": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 },
+        "exists": { "type": "boolean" },
+        "action": { "$ref": "#/$defs/FileAction" },
+        "status": { "type": "string", "minLength": 1 },
+        "summary": { "type": "string" },
+        "content": { "type": "string" },
+        "reason": { "type": "string" },
+        "manualGuidance": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "HarnessPlan": {
+      "type": "object",
+      "required": ["harness", "currentStatus", "status", "conflicts", "invalidFiles", "manualGuidance", "files"],
+      "properties": {
+        "harness": { "$ref": "common.schema.json#/$defs/Harness" },
+        "currentStatus": { "$ref": "#/$defs/HealthStatus" },
+        "status": { "type": "string", "minLength": 1 },
+        "conflicts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/IssueDetail" }
+        },
+        "invalidFiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/IssueDetail" }
+        },
+        "manualGuidance": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "files": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PlannedFile" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "SetupPlanResponse": {
+      "type": "object",
+      "required": [
+        "operation",
+        "homeDir",
+        "repoDir",
+        "backupDir",
+        "harnesses",
+        "files",
+        "hasChanges",
+        "needsBackup",
+        "hasConflicts",
+        "hasErrors"
+      ],
+      "properties": {
+        "operation": { "type": "string", "enum": ["setup", "uninstall"] },
+        "homeDir": { "type": "string", "minLength": 1 },
+        "repoDir": { "type": "string", "minLength": 1 },
+        "backupDir": { "type": "string", "minLength": 1 },
+        "runtime": { "type": "string", "enum": ["node", "bun"] },
+        "sync": { "type": "boolean" },
+        "harnesses": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/HarnessPlan" }
+        },
+        "files": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PlannedFile" }
+        },
+        "hasChanges": { "type": "boolean" },
+        "needsBackup": { "type": "boolean" },
+        "hasConflicts": { "type": "boolean" },
+        "hasErrors": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "BackupRecord": {
+      "type": "object",
+      "required": ["sourcePath", "backupPath"],
+      "properties": {
+        "sourcePath": { "type": "string", "minLength": 1 },
+        "backupPath": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "AppliedSummary": {
+      "type": "object",
+      "required": ["operation", "dryRun", "backupDir", "backups", "created", "updated", "deleted", "skipped", "noop"],
+      "properties": {
+        "operation": { "type": "string", "enum": ["setup", "uninstall"] },
+        "dryRun": { "type": "boolean" },
+        "backupDir": { "type": ["string", "null"] },
+        "backups": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BackupRecord" }
+        },
+        "created": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PlannedFile" }
+        },
+        "updated": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PlannedFile" }
+        },
+        "deleted": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PlannedFile" }
+        },
+        "skipped": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PlannedFile" }
+        },
+        "noop": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PlannedFile" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "SetupApplyResponse": {
+      "type": "object",
+      "required": ["plan", "applied", "inspection"],
+      "properties": {
+        "plan": { "$ref": "#/$defs/SetupPlanResponse" },
+        "applied": { "$ref": "#/$defs/AppliedSummary" },
+        "inspection": { "$ref": "#/$defs/SetupInspectionResponse" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -3,12 +3,15 @@ import { InstanceRecord, sameProcess, toIso } from './core/state.js'
 import { Topology } from './core/sessions.js'
 import { Sources } from './core/sources.js'
 
+const ASYNC_PROBE_PENDING = Symbol('async_probe_pending')
+
 // All deadlines use receipt time. Only state and ordering use the Adapter's occurred_at.
 export class MonitorCore {
   diagnostics = {}
   revision = 0
   #instances = new Map()
   #runtime = new WeakMap()
+  #pendingProbes = new Map()
   #sources
   #topology
   #now
@@ -123,6 +126,15 @@ export class MonitorCore {
     for (const instance of this.#sources.disconnect(connectionId)) {
       this.#handleSourceLoss(instance, now, 'adapter_disconnected')
     }
+  }
+
+  get hasPendingTickWork() {
+    if (this.#instances.size === 0) return false
+    if (this.#pendingProbes.size > 0 || this.#topology.hasPendingWork) return true
+    for (const instance of this.#instances.values()) {
+      if (instance.isActive) return true
+    }
+    return false
   }
 
   tick() {
@@ -250,7 +262,17 @@ export class MonitorCore {
   #handleSourceLoss(instance, now, reason, lostAt = now) {
     const runtime = this.#runtimeOf(instance)
     if (!instance.isActive || this.#sources.hasActiveLease(instance)) return
-    if (this.#checkProcess(instance, now) === false || runtime.exclusiveAlive) return
+    const probeOutcome = this.#checkProcess(instance, now, (alive, settledNow) => {
+      this.#applySourceLossOutcome(instance, settledNow, reason, lostAt, alive)
+    })
+    if (probeOutcome === ASYNC_PROBE_PENDING) return
+    this.#applySourceLossOutcome(instance, now, reason, lostAt, probeOutcome)
+  }
+
+  #applySourceLossOutcome(instance, now, reason, lostAt, alive) {
+    const runtime = this.#runtimeOf(instance)
+    if (!instance.isActive || this.#sources.hasActiveLease(instance)) return
+    if (alive === false || runtime.exclusiveAlive) return
 
     if (reason === 'adapter_disconnected' && this.#timeouts.reconnectGraceMs > 0) {
       runtime.graceUntil = now + this.#timeouts.reconnectGraceMs
@@ -259,13 +281,8 @@ export class MonitorCore {
     }
   }
 
-  #checkProcess(instance, now) {
-    const fingerprint = instance.view.process
-    if (!fingerprint) return
-
+  #applyProcessProbeResult(instance, fingerprint, now, alive) {
     const runtime = this.#runtimeOf(instance)
-    runtime.nextProbe = now + this.#timeouts.probeIntervalMs
-    const alive = this.#probe(fingerprint)
     runtime.exclusiveAlive = Boolean(alive && !fingerprint.shared)
     if (alive !== false) return alive
 
@@ -280,6 +297,49 @@ export class MonitorCore {
       if (other.isActive) this.#markStale(other, now, 'process_lost')
     }
     return false
+  }
+
+  #checkProcess(instance, now, onAsyncResult) {
+    const fingerprint = instance.view.process
+    if (!fingerprint) return
+
+    const runtime = this.#runtimeOf(instance)
+    runtime.nextProbe = now + this.#timeouts.probeIntervalMs
+
+    const key = `${fingerprint.pid}:${fingerprint.started_at}`
+    const existing = this.#pendingProbes.get(key)
+    if (existing) {
+      existing.waiters.push({ instance, fingerprint, onAsyncResult })
+      return ASYNC_PROBE_PENDING
+    }
+
+    const result = this.#probe(fingerprint)
+    if (typeof result?.then !== 'function') {
+      return this.#applyProcessProbeResult(instance, fingerprint, now, result)
+    }
+
+    const entry = { waiters: [{ instance, fingerprint, onAsyncResult }] }
+    this.#pendingProbes.set(key, entry)
+    Promise.resolve(result).then(
+      alive => {
+        this.#pendingProbes.delete(key)
+        const settledNow = this.#now()
+        for (const waiter of entry.waiters) {
+          if (!sameProcess(waiter.instance.view.process, waiter.fingerprint)) continue
+          this.#applyProcessProbeResult(waiter.instance, waiter.fingerprint, settledNow, alive)
+          waiter.onAsyncResult?.(alive, settledNow)
+        }
+      },
+      () => {
+        this.#pendingProbes.delete(key)
+        const settledNow = this.#now()
+        for (const waiter of entry.waiters) {
+          if (!sameProcess(waiter.instance.view.process, waiter.fingerprint)) continue
+          waiter.onAsyncResult?.(undefined, settledNow)
+        }
+      },
+    )
+    return ASYNC_PROBE_PENDING
   }
 
   #markStale(instance, now, reason) {
@@ -314,7 +374,17 @@ export class MonitorCore {
     const isProbeDue = runtime.nextProbe !== undefined && runtime.nextProbe <= now
 
     if (isProbeDue || shouldVerifyBeforeTimeout) {
-      if (this.#checkProcess(instance, now) === false) return
+      const outcome = this.#checkProcess(instance, now, shouldVerifyBeforeTimeout
+        ? (alive) => {
+          if (alive === false || runtime.exclusiveAlive) return
+          if (instance.isActive && instance.view.primary_state === 'working' &&
+              !this.#sources.hasActiveLease(instance) &&
+              this.#now() >= instance.lastSeen + this.#timeouts.unprotectedTimeoutMs) {
+            this.#markStale(instance, unprotectedDeadline, 'heartbeat_timeout')
+          }
+        }
+        : undefined)
+      if (outcome === false || outcome === ASYNC_PROBE_PENDING) return
     }
     if (isSilentWorking && !runtime.exclusiveAlive) {
       this.#markStale(instance, unprotectedDeadline, 'heartbeat_timeout')
