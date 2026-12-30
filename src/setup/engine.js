@@ -243,8 +243,9 @@ function planHarness(operation, inspected, context, runtimeSpec) {
   const config = getHarnessConfig(inspected.harness)
   const manualGuidance = operation === 'setup' ? inspected.manualGuidance : []
 
-  // Corrupt or unreadable target files block any write for this harness.
-  if (inspected.status === 'invalid_config') {
+  // Corrupt or unreadable target files block any write for this harness,
+  // unless the harness explicitly supports partial uninstall of healthy independent managed files.
+  if (inspected.status === 'invalid_config' && !(operation === 'uninstall' && config.allowPartialInvalidUninstall)) {
     const invalidReason = inspected.invalidFiles.map(f => f.reason).join('; ')
     return {
       harness: config.id,
@@ -284,7 +285,7 @@ function planHarness(operation, inspected, context, runtimeSpec) {
 function summarizePlan(operation, meta, harnessPlans) {
   const files = harnessPlans.flatMap(h => h.files)
   const hasChanges = files.some(f => f.action === 'create' || f.action === 'update' || f.action === 'delete')
-  const needsBackup = files.some(f => (f.action === 'update' || f.action === 'delete') && f.exists)
+  const needsBackup = files.some(f => (f.action === 'update' || f.action === 'delete') && f.exists && !f.skipBackup)
   const hasConflicts = files.some(f => f.status === 'conflict')
   const hasErrors = files.some(f => f.status === 'invalid_config')
 
@@ -352,6 +353,14 @@ export async function applyPlan(plan, options = {}) {
   const noop = []
   const backups = []
 
+  if (!dryRun) {
+    for (const file of plan.files) {
+      if (file.action === 'skip' || file.action === 'noop') continue
+      const config = getHarnessConfig(file.harness)
+      if (config.verify) await config.verify(file)
+    }
+  }
+
   for (const file of plan.files) {
     if (file.action === 'skip') {
       skipped.push(file)
@@ -372,20 +381,35 @@ export async function applyPlan(plan, options = {}) {
     const config = getHarnessConfig(file.harness)
     if (config.verify) await config.verify(file)
 
-    if ((file.action === 'update' || file.action === 'delete') && file.exists) {
+    if ((file.action === 'update' || file.action === 'delete') && file.exists && !file.skipBackup) {
       const backupPath = await backupFile(file.path, { backupDir, homeDir })
       backups.push({ sourcePath: file.path, backupPath })
     }
 
-    if (file.action === 'create') {
-      await atomicWriteFile(file.path, file.content, { mode: file.mode })
-      created.push(file)
-    } else if (file.action === 'update') {
-      await atomicWriteFile(file.path, file.content, { mode: file.mode })
-      updated.push(file)
+    if (file.action === 'create' || file.action === 'update') {
+      const content = config.materializeContent ? await config.materializeContent(file) : file.content
+      await atomicWriteFile(file.path, content, { mode: file.mode, dirMode: file.dirMode })
+      if (file.action === 'create') created.push(file)
+      else updated.push(file)
     } else if (file.action === 'delete') {
       await safeDeleteFile(file.path)
       deleted.push(file)
+    }
+  }
+
+  if (!dryRun && deleted.length > 0) {
+    const deletedByHarness = new Map()
+    for (const file of deleted) {
+      let list = deletedByHarness.get(file.harness)
+      if (!list) {
+        list = []
+        deletedByHarness.set(file.harness, list)
+      }
+      list.push(file)
+    }
+    for (const [harnessId, harnessDeleted] of deletedByHarness) {
+      const config = getHarnessConfig(harnessId)
+      if (config.afterDelete) await config.afterDelete(harnessDeleted)
     }
   }
 

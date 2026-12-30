@@ -42,6 +42,15 @@ export class Topology {
     return this.#nodes.get(instance)?.fields ?? DEFAULT_FIELDS
   }
 
+  get hasPendingWork() {
+    if (this.#nextArchive !== Infinity) return true
+    for (const instance of this.#instances.values()) {
+      const meta = this.#nodes.get(instance)
+      if (meta?.bufferUntil) return true
+    }
+    return false
+  }
+
   consumeArchiveDue(now) {
     if (this.#nextArchive > now) return false
     this.#nextArchive = Infinity

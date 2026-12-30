@@ -250,7 +250,7 @@ test('Managed setup preserves user fields, stays idempotent, migrates paths and 
     const plan1 = await planSetup(baseCtx)
     assert.equal(plan1.hasChanges, true)
     const res1 = await applyPlan(plan1)
-    assert.equal(res1.created.length, 3) // pi extension, DSH Web and Desktop profiles
+    assert.equal(res1.created.length, 7) // pi extension, DSH Web/Desktop profiles, OpenClaw config & gateway-observer, Hermes plugin.yaml & __init__.py
     assert.equal(res1.updated.length, 4) // claude, codex, agy hooks, agy settings updated
     assert.equal(res1.backups.length, 4)
 
@@ -585,8 +585,10 @@ test('Precision uninstall removes only managed entries, preserves post-install u
     const res = await applyPlan(uninstallPlan)
 
     assert.equal(res.updated.length, 4)
-    assert.equal(res.deleted.length, 3) // pi extension and both generated DSH patches
-    assert.equal(res.backups.length, 7)
+    assert.equal(res.deleted.length, 7) // pi extension, both generated DSH patches, generated OpenClaw config & gateway-observer, and Hermes plugin.yaml & __init__.py
+    // OpenClaw's gateway-observer.json holds an Ed25519 private key and intentionally skips backups (F4).
+    assert.equal(res.backups.length, 10)
+    assert.equal(res.backups.some(b => b.sourcePath.endsWith('gateway-observer.json')), false)
 
     // Claude preserves editor + user Stop hook, cleans all other 18 empty event arrays
     const claudeAfter = await readJson(claudePath)
@@ -636,7 +638,7 @@ test('dryRun mode produces full plan summary with zero filesystem writes', async
     const plan = await planSetup(ctx)
     const result = await applyPlan(plan, { dryRun: true })
     assert.equal(result.dryRun, true)
-    assert.equal(result.created.length, 7)
+    assert.equal(result.created.length, 11)
     assert.equal(result.backups.length, 0)
     assert.deepEqual(await readdir(homeDir), [])
   } finally {
@@ -684,6 +686,8 @@ test('CLI status subcommand works without ajv/node_modules, filters by --harness
     assert.match(fullRun.stdout, /- pi: not_installed/)
     assert.match(fullRun.stdout, /- dsh: not_installed/)
     assert.match(fullRun.stdout, /- dsh-desktop: not_installed/)
+    assert.match(fullRun.stdout, /- openclaw: not_installed/)
+    assert.match(fullRun.stdout, /- hermes: not_installed/)
 
     // Supports --harness filtering
     const filteredRun = spawnSync(process.execPath, [BIN_PATH, 'status', '--harness', 'claude,codex'], {

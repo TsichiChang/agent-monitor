@@ -27,11 +27,23 @@ test('harnesses.json keeps only agent-monitor domain fields and host facade expo
     }
   }
   assert.equal(typeof serve, 'function')
-  assert.deepEqual([...HARNESS_ORDER], ['claude', 'codex', 'agy', 'pi', 'dsh', 'dsh-desktop'])
+  assert.deepEqual([...HARNESS_ORDER], ['claude', 'codex', 'agy', 'pi', 'dsh', 'dsh-desktop', 'openclaw', 'hermes'])
   assert.deepEqual([...SCAN_HARNESSES], ['claude', 'codex', 'agy'])
   const all = harnessMetadata()
   assert.equal(all.length, raw.length)
   assert.equal(harnessMetadata('dsh')?.dshProfile, 'web')
+  const openclaw = harnessMetadata('openclaw')
+  assert.equal(openclaw?.displayName, 'OpenClaw')
+  assert.equal(openclaw?.shortLabel, 'OpenClaw')
+  assert.equal(openclaw?.setup, true)
+  assert.equal(typeof openclaw?.setupHint, 'string')
+  assert.ok(openclaw.setupHint.trim().length > 0)
+  const hermes = harnessMetadata('hermes')
+  assert.equal(hermes?.displayName, 'Hermes')
+  assert.equal(hermes?.shortLabel, 'Hermes')
+  assert.equal(hermes?.setup, true)
+  assert.equal(typeof hermes?.setupHint, 'string')
+  assert.ok(hermes.setupHint.trim().length > 0)
   assert.equal(harnessMetadata('missing'), undefined)
   // Defensive copies prevent external callers from mutating catalog metadata.
   all[0].displayName = 'mutated'

@@ -1,0 +1,11 @@
+{
+  "id": "agent-monitor",
+  "name": "Agent Monitor",
+  "version": "1.0.0",
+  "description": "Read-only local TUI session observability for agent-monitor",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

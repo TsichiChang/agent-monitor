@@ -1,9 +1,47 @@
 import { randomBytes } from 'node:crypto'
-import { chmod, copyFile, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, lstat, mkdir, readFile, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 export function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+export function expandHome(rawPath, homeDir) {
+  if (rawPath === '~') return homeDir
+  if (rawPath.startsWith('~/')) return join(homeDir, rawPath.slice(2))
+  return rawPath
+}
+
+export async function lstatSafe(targetPath) {
+  try {
+    return { exists: true, info: await lstat(targetPath) }
+  } catch (error) {
+    if (error.code === 'ENOENT') return { exists: false }
+    return { exists: true, error: error.message }
+  }
+}
+
+export async function checkNoSymlinkDir(dirPath) {
+  const checked = await lstatSafe(dirPath)
+  if (!checked.exists) return { exists: false, ok: true }
+  if (checked.error) return { exists: true, ok: false, kind: 'error', error: checked.error }
+  if (checked.info.isSymbolicLink()) return { exists: true, ok: false, kind: 'symlink' }
+  if (!checked.info.isDirectory()) return { exists: true, ok: false, kind: 'not_dir' }
+  return { exists: true, ok: true }
+}
+
+export async function readNoSymlinkFile(filePath) {
+  const checked = await lstatSafe(filePath)
+  if (!checked.exists) return { exists: false }
+  if (checked.error) return { exists: true, ok: false, kind: 'error', error: checked.error }
+  if (checked.info.isSymbolicLink()) return { exists: true, ok: false, kind: 'symlink' }
+  if (!checked.info.isFile()) return { exists: true, ok: false, kind: 'non_file' }
+  try {
+    const content = await readFile(filePath, 'utf8')
+    return { exists: true, ok: true, content, mode: checked.info.mode & 0o777 }
+  } catch (error) {
+    return { exists: true, ok: false, kind: 'error', error: error.message }
+  }
 }
 
 export function serializeJson(data) {
@@ -111,7 +149,12 @@ export async function readJsonObjectFile(filePath) {
 export async function atomicWriteFile(filePath, content, options = {}) {
   const absPath = resolve(filePath)
   const dir = dirname(absPath)
-  await mkdir(dir, { recursive: true })
+  if (options.dirMode !== undefined) {
+    await mkdir(dir, { recursive: true, mode: options.dirMode })
+    await chmod(dir, options.dirMode)
+  } else {
+    await mkdir(dir, { recursive: true })
+  }
 
   let targetMode = options.mode
   if (targetMode === undefined) {
@@ -138,4 +181,23 @@ export async function atomicWriteFile(filePath, content, options = {}) {
 
 export async function safeDeleteFile(filePath) {
   await unlink(resolve(filePath))
+}
+
+export async function safeRemoveEmptyDir(dirPath) {
+  const absDir = resolve(dirPath)
+  let info
+  try {
+    info = await lstat(absDir)
+  } catch (error) {
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) return false
+  try {
+    await rmdir(absDir)
+    return true
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTEMPTY' || error.code === 'EEXIST') return false
+    throw error
+  }
 }
